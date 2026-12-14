@@ -226,7 +226,8 @@
       return `[\n${value.map((v) => `${child}${write(v, indent + 1)}`).join("\n")}\n${pad}]`;
     }
     if (value && typeof value === "object") {
-      const entries = Object.entries(value);
+      // 忽略编辑器挂在数据对象上的内部字段（__file / __path 等）
+      const entries = Object.entries(value).filter(([k]) => !k.startsWith("__"));
       if (!entries.length) return "{ }";
       return `{\n${entries.map(([k, v]) => `${child}${keyName(k)}: ${write(v, indent + 1)}`).join("\n")}\n${pad}}`;
     }

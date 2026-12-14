@@ -1,9 +1,26 @@
 (function () {
   "use strict";
 
-  const GRID = 72;
-  const WORLD = 4000;
-  const CENTER = WORLD / 2;
+  /* ================= 常量 ================= */
+  const NS = "http://www.w3.org/2000/svg";
+  const CFG = {
+    CELL: 64,            // 两格中心之间的像素距离（FTB 的 bs + bp）
+    CENTER: 2000,        // 世界原点
+    ICON_SCALE: 0.66,    // 物品图标 / 形状直径
+    ASSET: "https://cdn.jsdelivr.net/gh/InventivetalentDev/minecraft-assets@1.20.1/assets/minecraft/textures/",
+    LANG: "https://cdn.jsdelivr.net/gh/InventivetalentDev/minecraft-assets@1.20.1/assets/minecraft/lang/zh_cn.json"
+  };
+
+  const SHAPES = [
+    ["", "默认形状"],
+    ["circle", "圆形"],
+    ["square", "方形"],
+    ["rsquare", "圆角方形"],
+    ["diamond", "菱形"],
+    ["hexagon", "六边形"],
+    ["octagon", "八边形"]
+  ];
+
   const state = {
     files: new Map(),
     chapters: [],
@@ -12,60 +29,267 @@
     selectedChapter: null,
     selectedQuestId: null,
     zoom: 1,
-    panX: 120,
-    panY: 90,
+    panX: 0,
+    panY: 0,
     search: "",
+    showTitles: true,
+    showGrid: true,
+    collapsedGroups: new Set(),
     rootHandle: null
   };
 
   const el = {};
+  const view = new Map();       // 任务 id -> 画布上的元素记录
+  let viewLines = [];           // 依赖线记录
+  let langTable = null;         // 物品中文名
+  let tooltipTimer = 0;
+  let coordInputs = null;       // 属性面板里的 X / Y 输入框
+  let shapeRootEl = null;       // 任务形状所在 <g>
+
   document.addEventListener("DOMContentLoaded", init);
 
+  /* ================= 初始化 ================= */
   function init() {
-    for (const id of [
-      "packTitle", "openFolderBtn", "fileInput", "saveCurrentBtn", "saveAllBtn", "downloadCurrentBtn",
-      "chapterSearch", "stats", "chapterList", "fitBtn", "zoomOutBtn", "zoomRange", "zoomInBtn",
-      "addQuestBtn", "duplicateQuestBtn", "deleteQuestBtn", "status", "viewport", "world", "links",
-      "imagesLayer", "nodesLayer", "inspectorContent"
-    ]) el[id] = document.getElementById(id);
+    [
+      "packTitle", "packSubtitle", "textureBadge", "openFolderBtn", "openPackBtn", "fileInput", "sampleBtn", "saveCurrentBtn",
+      "assetHint", "assetHintBtn",
+      "saveAllBtn", "downloadCurrentBtn", "chapterCount", "chapterSearch", "chapterList", "stats",
+      "chapterTitle", "chapterSub", "fitBtn", "zoomOutBtn", "zoomLabel", "zoomInBtn",
+      "toggleTitlesBtn", "toggleGridBtn", "addQuestBtn", "duplicateQuestBtn", "deleteQuestBtn",
+      "viewport", "gridLayer", "world", "imagesLayer", "links", "shapes", "nodesLayer",
+      "labelsLayer", "emptyHint", "status", "cursorInfo", "inspectorContent", "inspectorTarget", "tooltip"
+    ].forEach((id) => { el[id] = document.getElementById(id); });
 
+    injectSvgDefs();
+    bindEvents();
+    loadLanguage();
+    applyTransform();
+    updateButtons();
+
+    const urlBase = new URLSearchParams(location.search).get("local");
+    if (urlBase) openFromUrl(urlBase);
+  }
+
+  function injectSvgDefs() {
+    el.shapes.textContent = "";
+
+    const defs = document.createElementNS(NS, "defs");
+    const gradient = document.createElementNS(NS, "radialGradient");
+    gradient.setAttribute("id", "nodeFill");
+    gradient.setAttribute("cx", "50%");
+    gradient.setAttribute("cy", "15%");
+    gradient.setAttribute("r", "85%");
+    [
+      ["0%", "#3b424d"],
+      ["58%", "#252a32"],
+      ["100%", "#14171c"]
+    ].forEach(([offset, color]) => {
+      const stop = document.createElementNS(NS, "stop");
+      stop.setAttribute("offset", offset);
+      stop.setAttribute("stop-color", color);
+      stop.setAttribute("stop-opacity", "0.98");
+      gradient.appendChild(stop);
+    });
+    defs.appendChild(gradient);
+
+    const root = document.createElementNS(NS, "g");
+    root.setAttribute("id", "shapeRoot");
+
+    el.shapes.append(defs, root);
+    shapeRootEl = root;
+  }
+
+  function bindEvents() {
     el.openFolderBtn.addEventListener("click", openFolder);
+    el.openPackBtn.addEventListener("click", openPack);
+    el.assetHintBtn.addEventListener("click", openPack);
     el.fileInput.addEventListener("change", importFiles);
+    el.sampleBtn.addEventListener("click", loadSample);
     el.saveCurrentBtn.addEventListener("click", saveCurrent);
     el.saveAllBtn.addEventListener("click", saveAll);
     el.downloadCurrentBtn.addEventListener("click", downloadCurrent);
+
     el.chapterSearch.addEventListener("input", () => {
       state.search = el.chapterSearch.value.trim().toLowerCase();
       renderChapterList();
     });
+
     el.fitBtn.addEventListener("click", fitChapter);
-    el.zoomOutBtn.addEventListener("click", () => setZoom(state.zoom * 0.85));
-    el.zoomInBtn.addEventListener("click", () => setZoom(state.zoom * 1.15));
-    el.zoomRange.addEventListener("input", () => setZoom(Number(el.zoomRange.value) / 100, false));
+    el.zoomOutBtn.addEventListener("click", () => zoomAt(1 / 1.18));
+    el.zoomInBtn.addEventListener("click", () => zoomAt(1.18));
+    el.toggleTitlesBtn.addEventListener("click", () => {
+      state.showTitles = !state.showTitles;
+      el.toggleTitlesBtn.classList.toggle("on", state.showTitles);
+      el.labelsLayer.classList.toggle("off", !state.showTitles);
+    });
+    el.toggleGridBtn.addEventListener("click", () => {
+      state.showGrid = !state.showGrid;
+      el.toggleGridBtn.classList.toggle("on", state.showGrid);
+      el.gridLayer.classList.toggle("off", !state.showGrid);
+    });
+
     el.addQuestBtn.addEventListener("click", addQuest);
     el.duplicateQuestBtn.addEventListener("click", duplicateQuest);
     el.deleteQuestBtn.addEventListener("click", deleteQuest);
+
     el.viewport.addEventListener("pointerdown", beginPan);
-    updateButtons();
-    applyTransform();
+    el.viewport.addEventListener("wheel", onWheel, { passive: false });
+    el.viewport.addEventListener("dblclick", onViewportDoubleClick);
+    el.viewport.addEventListener("pointermove", (event) => {
+      const rect = el.viewport.getBoundingClientRect();
+      const wx = (event.clientX - rect.left - state.panX) / state.zoom;
+      const wy = (event.clientY - rect.top - state.panY) / state.zoom;
+      el.cursorInfo.textContent = `x ${((wx - CFG.CENTER) / CFG.CELL).toFixed(2)}  y ${((wy - CFG.CENTER) / CFG.CELL).toFixed(2)}`;
+    });
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", () => applyTransform());
+  }
+
+  function loadLanguage() {
+    fetch(CFG.LANG)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!json) return;
+        langTable = json;
+        if (state.chapters.length) {
+          renderChapterList();
+          renderCanvas();
+        }
+      })
+      .catch(() => { /* 离线时退化为英文 id */ });
+  }
+
+  /* ================= 载入数据 ================= */
+  // 从 URL 载入：?local=<base>，base 下需有 manifest.json（{ files: ["data.snbt", ...] }）
+  async function openFromUrl(base) {
+    try {
+      setStatus("正在从 URL 载入任务书…");
+      if (!/^(https?:)?\//.test(base)) base = "/" + base;
+      const dir = base.endsWith("/") ? base : base + "/";
+      const res = await fetch(dir + "manifest.json", { cache: "no-store" });
+      if (!res.ok) throw new Error("manifest.json 读取失败 " + res.status);
+      const manifest = await res.json();
+      const items = [];
+      for (const rel of manifest.files) {
+        const url = dir + rel.split("/").map(encodeURIComponent).join("/");
+        const r = await fetch(url, { cache: "no-store" });
+        if (!r.ok) throw new Error(rel + " 读取失败 " + r.status);
+        items.push({ path: rel, text: await r.text(), handle: null });
+      }
+      state.rootHandle = null;
+      await loadFiles(items);
+      setStatus("已从 URL 载入 " + items.length + " 个 SNBT 文件");
+    } catch (error) {
+      setStatus("URL 载入失败：" + error.message, true);
+    }
   }
 
   async function openFolder() {
     if (!window.showDirectoryPicker) {
-      setStatus("当前 Chrome 不支持目录写入权限，请使用导入文件。", true);
+      setStatus("当前浏览器不支持目录写入权限，请改用「导入文件」", true);
       el.fileInput.click();
       return;
     }
     try {
       const handle = await window.showDirectoryPicker({ id: "ftb-quests-folder", mode: "readwrite" });
-      state.rootHandle = handle;
+
+      // 如果选的是整合包根目录，顺手把纹理也索引了
+      let quests = handle;
+      try {
+        const config = await handle.getDirectoryHandle("config");
+        const ftbquests = await config.getDirectoryHandle("ftbquests");
+        quests = await ftbquests.getDirectoryHandle("quests");
+      } catch (error) { /* 选的就是 quests 目录 */ }
+
+      if (quests !== handle) {
+        setStatus("检测到整合包根目录，正在索引纹理…");
+        try {
+          await window.MCResources.scanRoot(handle, (progress) => {
+            setStatus(`正在索引纹理 ${progress.done}/${progress.total} …`);
+          });
+          failedIcons.clear();
+          window.MCModel3D?.reset();
+        } catch (error) { /* 索引失败不影响任务书载入 */ }
+      }
+
+      state.rootHandle = quests;
       const files = [];
-      await walkHandle(handle, "", files);
+      await walkHandle(quests, "", files);
       await loadFiles(files);
       setStatus(`已载入 ${files.length} 个 SNBT 文件`);
     } catch (error) {
       if (error.name !== "AbortError") setStatus(error.message, true);
     }
+  }
+
+  // 选择整合包版本目录：索引 mods / kubejs 纹理，并自动载入任务书
+  async function openPack() {
+    if (!window.showDirectoryPicker) {
+      setStatus("当前浏览器不支持目录访问，请用 Chrome 打开本页面", true);
+      return;
+    }
+
+    let handle = null;
+    try {
+      handle = await window.showDirectoryPicker({ id: "mc-pack", mode: "readwrite" });
+    } catch (error) {
+      if (error.name === "AbortError") return;
+      try {
+        handle = await window.showDirectoryPicker({ id: "mc-pack" });
+      } catch (fallbackError) {
+        if (fallbackError.name !== "AbortError") setStatus(fallbackError.message, true);
+        return;
+      }
+    }
+
+    const buttonLabel = el.openPackBtn.textContent;
+    el.openPackBtn.disabled = true;
+    el.openPackBtn.textContent = "索引中…";
+    setStatus("正在索引整合包纹理…");
+
+    let result;
+    try {
+      result = await window.MCResources.scanRoot(handle, (progress) => {
+        setStatus(`正在索引纹理 ${progress.done}/${progress.total} …`);
+      });
+    } catch (error) {
+      setStatus(`索引纹理失败：${error.message}`, true);
+      return;
+    } finally {
+      el.openPackBtn.disabled = false;
+      el.openPackBtn.textContent = buttonLabel;
+    }
+
+    const { stats } = result;
+    let questsHandle = result.questsHandle;
+    // 用户如果直接选了 quests 目录，就把它当成任务书目录
+    if (!questsHandle) {
+      try {
+        await handle.getDirectoryHandle("chapters");
+        questsHandle = handle;
+      } catch (error) { /* 不是任务书目录 */ }
+    }
+
+    failedIcons.clear();
+    window.MCModel3D?.reset();
+    if (questsHandle) {
+      state.rootHandle = questsHandle;
+      const files = [];
+      await walkHandle(questsHandle, "", files);
+      await loadFiles(files);
+    }
+
+    const summary = stats.textures
+      ? `已索引 ${stats.textures} 张纹理（${stats.jars} 个 jar、${stats.zips} 个资源包、${stats.packs} 个 paxi 资源包、${stats.files} 个文件夹纹理）`
+      : "没有索引到任何纹理：请确认选择的是 versions 下的整合包根目录（里面有 mods 和 config 文件夹）";
+
+    if (questsHandle) {
+      setStatus(summary, !stats.textures);
+    } else {
+      setStatus(`${summary}；也没有找到任务书目录`, true);
+    }
+    renderCanvas();
   }
 
   async function walkHandle(handle, prefix, out) {
@@ -89,7 +313,14 @@
     })));
     state.rootHandle = null;
     await loadFiles(loaded);
-    setStatus(`已导入 ${loaded.length} 个 SNBT 文件，浏览器无写入权限时可下载修改文件`);
+    setStatus(`已导入 ${loaded.length} 个 SNBT 文件（无写入权限时保存会改为下载）`);
+    event.target.value = "";
+  }
+
+  function loadSample() {
+    state.rootHandle = null;
+    loadFiles(SAMPLE_FILES.map((item) => ({ path: item.path, text: item.text, handle: null })))
+      .then(() => setStatus("已载入示例任务书，可直接在画布上拖动查看效果"));
   }
 
   async function loadFiles(items) {
@@ -109,8 +340,10 @@
         errors.push(`${path}: ${error.message}`);
       }
     }
+    state.selectedQuestId = null;
     indexProject();
     renderAll();
+    fitChapter();
     if (errors.length) setStatus(`解析失败 ${errors.length} 个文件，首个错误：${errors[0]}`, true);
   }
 
@@ -123,16 +356,30 @@
     state.data = dataFile ? dataFile.data : null;
     const groupFile = findFile((path) => path.endsWith("chapter_groups.snbt"));
     state.groups = groupFile?.data?.chapter_groups || [];
+
     state.chapters = [];
     for (const file of state.files.values()) {
       if (!/chapters\/[^/]+\.snbt$/i.test(file.path)) continue;
       const chapter = file.data;
       chapter.__file = file;
       chapter.__path = file.path;
-      chapter.__name = chapter.title || chapter.filename || file.path.split("/").pop().replace(/\.snbt$/i, "");
+      chapter.__name = plainText(chapter.title) || chapter.filename || file.path.split("/").pop().replace(/\.snbt$/i, "");
       state.chapters.push(chapter);
     }
-    state.chapters.sort((a, b) => byNumber(a.order_index, b.order_index) || a.__name.localeCompare(b.__name, "zh-Hans-CN"));
+    state.chapters.sort((a, b) =>
+      byNumber(a.order_index, b.order_index) || a.__name.localeCompare(b.__name, "zh-Hans-CN"));
+
+    // 主题里的 quest_spacing 决定元素相对一格的大小；没写主题时按 FTB 常见布局取 1
+    state.questSpacing = 1;
+    for (const file of state.files.values()) {
+      if (!/themes\/[^/]+\.snbt$/i.test(file.path)) continue;
+      const spacing = SNBT.asNumber(file.data?.defaults?.quest_spacing, NaN);
+      if (Number.isFinite(spacing) && spacing >= 0 && spacing <= 8) {
+        state.questSpacing = spacing;
+        break;
+      }
+    }
+
     if (!state.selectedChapter || !state.chapters.includes(state.selectedChapter)) {
       state.selectedChapter = state.chapters[0] || null;
       state.selectedQuestId = null;
@@ -148,6 +395,7 @@
     return SNBT.asNumber(a, 0) - SNBT.asNumber(b, 0);
   }
 
+  /* ================= 渲染入口 ================= */
   function renderAll() {
     renderHeader();
     renderChapterList();
@@ -157,212 +405,954 @@
   }
 
   function renderHeader() {
-    const title = state.data?.title || "未载入任务书";
-    el.packTitle.textContent = title;
+    const title = plainText(state.data?.title) || "未载入任务书";
+    el.packTitle.innerHTML = state.data?.title ? parseMc(state.data.title) : escapeHtml(title);
+
     const questCount = state.chapters.reduce((sum, chapter) => sum + (chapter.quests || []).length, 0);
     const rewardTables = [...state.files.keys()].filter((path) => /reward_tables\/.+\.snbt$/i.test(path)).length;
-    el.stats.innerHTML = `章节：${state.chapters.length}<br>任务：${questCount}<br>奖励表：${rewardTables}<br>分组：${state.groups.length}`;
+    el.packSubtitle.textContent = state.chapters.length
+      ? `${state.chapters.length} 个章节 · ${questCount} 个任务 · ${rewardTables} 个奖励表`
+      : "选择 config/ftbquests/quests 文件夹开始";
+
+    el.chapterCount.textContent = String(state.chapters.length);
+    el.stats.innerHTML = [
+      `章节：<b>${state.chapters.length}</b>`,
+      `任务：<b>${questCount}</b>`,
+      `奖励表：<b>${rewardTables}</b>`,
+      `分组：<b>${state.groups.length}</b>`
+    ].join("<br>");
+
+    const chapter = state.selectedChapter;
+    el.chapterTitle.innerHTML = chapter ? parseMc(chapter.title || chapter.__name) : "未载入任务";
+    el.chapterSub.textContent = chapter
+      ? `${(chapter.quests || []).length} 个任务 · ${(chapter.images || []).length} 张装饰图`
+      : "";
   }
 
   function renderChapterList() {
+    const scrollTop = el.chapterList.scrollTop;
     el.chapterList.textContent = "";
     const query = state.search;
-    for (const chapter of state.chapters) {
+
+    const matchChapter = (chapter) => {
+      if (!query) return true;
       const quests = chapter.quests || [];
-      const text = `${chapter.__name} ${chapter.icon || ""} ${quests.map((q) => `${q.title || ""} ${q.subtitle || ""}`).join(" ")}`.toLowerCase();
-      if (query && !text.includes(query)) continue;
-      const item = document.createElement("div");
-      item.className = `chapterItem${chapter === state.selectedChapter ? " active" : ""}`;
-      item.innerHTML = `<span class="chapterIcon"></span><span class="chapterName"></span><span class="chapterMeta">${quests.length}</span>`;
-      item.querySelector(".chapterIcon").style.background = colorFor(chapter.icon || chapter.__name);
-      item.querySelector(".chapterName").textContent = chapter.__name;
-      item.addEventListener("click", () => {
-        state.selectedChapter = chapter;
-        state.selectedQuestId = null;
-        renderAll();
-        fitChapter();
-      });
-      el.chapterList.appendChild(item);
+      return [
+        plainText(chapter.title), chapter.filename || "", plainText(chapter.__name),
+        quests.map((q) => plainText(q.title)).join(" ")
+      ].join(" ").toLowerCase().includes(query);
+    };
+
+    // 按 chapter_groups 把章节归组，和游戏内章节栏一致
+    const groups = state.groups.map((group) => ({
+      id: idText(group.id),
+      title: String(group.title || idText(group.id)),
+      chapters: []
+    }));
+    const groupMap = new Map(groups.map((group) => [group.id, group]));
+    const ungrouped = [];
+
+    for (const chapter of state.chapters) {
+      const target = groupMap.get(idText(chapter.group));
+      if (target) target.chapters.push(chapter);
+      else ungrouped.push(chapter);
     }
+
+    // 根级（未分组）章节
+    for (const chapter of ungrouped) {
+      if (matchChapter(chapter)) el.chapterList.appendChild(chapterRow(chapter));
+    }
+
+    // 分组章节
+    for (const group of groups) {
+      const groupMatched = Boolean(query) && plainText(group.title).toLowerCase().includes(query);
+      const visible = group.chapters.filter((chapter) => groupMatched || matchChapter(chapter));
+      if (query && !visible.length) continue;
+      el.chapterList.appendChild(groupBlock(group, visible, Boolean(query) ? false : state.collapsedGroups.has(group.id)));
+    }
+
+    el.chapterList.scrollTop = scrollTop;
   }
 
+  function chapterRow(chapter) {
+    const quests = chapter.quests || [];
+    const item = document.createElement("div");
+    item.className = "chapterItem" + (chapter === state.selectedChapter ? " active" : "");
+
+    const iconBox = document.createElement("div");
+    iconBox.className = "chapterIcon";
+    iconBox.appendChild(createIconInner(chapterIconId(chapter), 18));
+
+    const name = document.createElement("span");
+    name.className = "chapterName";
+    name.innerHTML = parseMc(chapter.title || chapter.__name || "未命名章节");
+
+    const meta = document.createElement("span");
+    meta.className = "chapterMeta";
+    meta.textContent = String(quests.length);
+
+    item.append(iconBox, name, meta);
+    item.title = chapter.subtitle ? plainText(chapter.subtitle) : `${quests.length} 个任务`;
+    item.addEventListener("click", () => selectChapter(chapter));
+    return item;
+  }
+
+  function groupBlock(group, chapters, collapsed) {
+    const wrap = document.createElement("div");
+    wrap.className = "chapterGroup";
+
+    const head = document.createElement("div");
+    head.className = "groupHead";
+    const arrow = document.createElement("span");
+    arrow.className = "groupArrow";
+    arrow.textContent = collapsed ? "▶" : "▼";
+    const name = document.createElement("span");
+    name.className = "groupName";
+    name.innerHTML = parseMc(group.title);
+    const count = document.createElement("span");
+    count.className = "groupCount";
+    count.textContent = String(chapters.length);
+    head.append(arrow, name, count);
+    head.title = `${plainText(group.title)} · ${chapters.length} 个章节`;
+    head.addEventListener("click", () => {
+      if (state.collapsedGroups.has(group.id)) state.collapsedGroups.delete(group.id);
+      else state.collapsedGroups.add(group.id);
+      renderChapterList();
+    });
+    wrap.appendChild(head);
+
+    if (!collapsed) {
+      const items = document.createElement("div");
+      items.className = "groupItems";
+      if (chapters.length) {
+        for (const chapter of chapters) items.appendChild(chapterRow(chapter));
+      } else {
+        const empty = document.createElement("div");
+        empty.className = "groupEmpty";
+        empty.textContent = "（空分组）";
+        items.appendChild(empty);
+      }
+      wrap.appendChild(items);
+    }
+
+    return wrap;
+  }
+
+  function selectChapter(chapter) {
+    if (state.selectedChapter === chapter) return;
+    state.selectedChapter = chapter;
+    state.selectedQuestId = null;
+    renderHeader();
+    renderChapterList();
+    renderCanvas();
+    renderInspector();
+    updateButtons();
+    fitChapter();
+  }
+
+  /* ================= 画布渲染 ================= */
   function renderCanvas() {
-    el.links.textContent = "";
     el.imagesLayer.textContent = "";
     el.nodesLayer.textContent = "";
+    el.labelsLayer.textContent = "";
+    el.links.textContent = "";
+    if (!shapeRootEl) injectSvgDefs();
+    if (shapeRootEl) shapeRootEl.textContent = "";
+    view.clear();
+    viewLines = [];
+
     const chapter = state.selectedChapter;
-    if (!chapter) return;
+    el.emptyHint.classList.toggle("hidden", Boolean(chapter));
+    if (!chapter) {
+      applyTransform();
+      updateAssetState();
+      return;
+    }
+
     const quests = chapter.quests || [];
     const byId = new Map(quests.map((quest) => [quest.id, quest]));
-    for (const image of chapter.images || []) renderImage(image);
+
+    // 1. 装饰图片（最底层）。FTB 按 order 升序依次加入，后画的盖住先画的
+    const images = [...(chapter.images || [])];
+    images.sort((a, b) => SNBT.asNumber(a.order, 0) - SNBT.asNumber(b.order, 0));
+    for (const image of images) renderImage(image);
+
+    // 2. 依赖线
     for (const quest of quests) {
-      const deps = quest.dependencies || [];
-      for (const dep of deps) {
-        if (!byId.has(dep)) continue;
-        drawLink(byId.get(dep), quest, quest.hide_dependency_lines || chapter.default_hide_dependency_lines);
+      for (const dep of quest.dependencies || []) {
+        const from = byId.get(dep);
+        if (!from) continue;
+        const hide = Boolean(quest.hide_dependency_lines || chapter.default_hide_dependency_lines || state.data?.default_hide_dependency_lines);
+        const line = document.createElementNS(NS, "line");
+        line.setAttribute("class", `linkLine${hide ? " hiddenLine" : ""}`);
+        el.links.appendChild(line);
+        viewLines.push({ el: line, from, to: quest });
       }
     }
-    for (const quest of quests) renderQuest(quest);
+    updateLines();
+
+    // 3. 任务形状 + 图标 + 标题
+    for (const quest of quests) renderQuest(quest, chapter);
+
+    // 4. 跳转链接：外观是一个节点，图标和标题取被指向的任务
+    for (const link of chapter.quest_links || []) renderQuest(link, chapter, true);
+
+    applySelectionStyles();
     applyTransform();
+    updateAssetState();
+  }
+
+  // 跳转链接的目标可能在本章节，也可能在别的章节
+  function findQuestById(id) {
+    for (const chapter of state.chapters) {
+      const quest = (chapter.quests || []).find((entry) => entry.id === id);
+      if (quest) return { chapter, quest };
+    }
+    return null;
+  }
+
+  // 和游戏一致：没有标题时依次用副标题、第一个任务目标的标题
+  function questTitle(quest) {
+    return quest.title || quest.subtitle || (quest.tasks || [])[0]?.title || "未命名任务";
   }
 
   function renderImage(image) {
     const div = document.createElement("div");
     div.className = "imageNode";
-    const width = Math.max(48, SNBT.asNumber(image.width, 1) * GRID);
-    const height = Math.max(32, SNBT.asNumber(image.height, 1) * GRID);
-    div.style.left = `${toWorldX(image.x)}px`;
-    div.style.top = `${toWorldY(image.y)}px`;
+    const width = Math.max(8, SNBT.asNumber(image.width, 1) * CFG.CELL * elemScale());
+    const height = Math.max(8, SNBT.asNumber(image.height, 1) * CFG.CELL * elemScale());
+    const rotation = SNBT.asNumber(image.rotation, 0);
+
+    // FTB 里 x/y 是贴图中心；align_to_corner 时以左上角为锚点并绕左上角旋转
+    const cx = toWorldX(image.x);
+    const cy = toWorldY(image.y);
+    if (image.align_to_corner) {
+      div.style.left = `${cx - width / 2}px`;
+      div.style.top = `${cy - height / 2}px`;
+      div.style.transformOrigin = "0 0";
+      div.style.transform = `rotate(${rotation}deg)`;
+    } else {
+      div.style.left = `${cx}px`;
+      div.style.top = `${cy}px`;
+      div.style.transform = `translate(-50%, -50%) rotate(${rotation}deg)`;
+    }
+
     div.style.width = `${width}px`;
     div.style.height = `${height}px`;
-    div.style.transform = `translate(-50%, -50%) rotate(${SNBT.asNumber(image.rotation, 0)}deg)`;
-    div.textContent = shortId(image.image || "image");
+    const alpha = Math.max(0, Math.min(255, SNBT.asNumber(image.alpha, 255)));
+    if (alpha < 255) div.style.opacity = String(alpha / 255);
     el.imagesLayer.appendChild(div);
+
+    const res = window.MCResources;
+    const ref = res ? res.parseRef(image.image) : null;
+    const rawKey = ref ? res.key(ref.ns, ref.path) : "";
+    const resKey = rawKey ? res.resolveKey(rawKey) : "";
+
+    // 1. 优先本地整合包纹理
+    if (resKey && res.has(resKey)) {
+      div.classList.add("loading");
+      res.blobUrl(resKey).then((url) => {
+        if (!url || !div.isConnected) return;
+        div.classList.remove("loading");
+        paintImageTexture(div, url);
+      });
+      return;
+    }
+
+    // 2. 原版命名空间可以用在线材质兜底
+    if (ref && ref.ns === "minecraft") {
+      const remote = `${CFG.ASSET}${ref.path}.png`;
+      div.classList.add("loading");
+      const probe = new Image();
+      probe.onload = () => {
+        if (!div.isConnected) return;
+        div.classList.remove("loading");
+        paintImageTexture(div, remote);
+      };
+      probe.onerror = () => {
+        div.classList.remove("loading");
+        markImageMissing(div, image);
+      };
+      probe.src = remote;
+      return;
+    }
+
+    // 3. 找不到就低调占位，不抢画布视觉
+    markImageMissing(div, image);
   }
 
-  function renderQuest(quest) {
-    const node = document.createElement("div");
-    const shape = quest.shape || state.selectedChapter.default_quest_shape || state.data?.default_quest_shape || "circle";
-    node.className = `questNode ${shape}${quest.id === state.selectedQuestId ? " selected" : ""}`;
-    const size = Math.max(0.75, SNBT.asNumber(quest.size, 1));
-    node.style.left = `${toWorldX(quest.x)}px`;
-    node.style.top = `${toWorldY(quest.y)}px`;
-    node.style.width = `${Math.round(128 * size)}px`;
-    node.style.minHeight = `${Math.round(74 * size)}px`;
-    node.dataset.id = quest.id;
-    node.innerHTML = '<span class="itemSwatch"></span><span class="questText"><span class="questTitle"></span><span class="questSubtitle"></span></span>';
-    node.querySelector(".itemSwatch").style.background = colorFor(iconText(quest.icon || firstTaskItem(quest) || quest.title || quest.id));
-    node.querySelector(".questTitle").textContent = quest.title || quest.subtitle || quest.id;
-    node.querySelector(".questSubtitle").textContent = quest.subtitle || `${(quest.tasks || []).length} tasks / ${(quest.rewards || []).length} rewards`;
-    node.addEventListener("pointerdown", beginQuestDrag);
-    node.addEventListener("click", (event) => {
-      event.stopPropagation();
-      state.selectedQuestId = quest.id;
-      renderAll();
+  function markImageMissing(div, image) {
+    div.classList.add("placeholder");
+    const label = document.createElement("span");
+    label.className = "imageMissingText";
+    label.textContent = shortId(image.image || "image");
+    div.textContent = "";
+    div.appendChild(label);
+  }
+
+  // FTB 的 images 是整图拉伸绘制（像素放大），不做九宫格
+  function paintImageTexture(div, url) {
+    div.classList.remove("loading");
+    div.classList.add("filled");
+    div.style.backgroundImage = `url("${url}")`;
+  }
+
+  function renderQuest(quest, chapter, isLink = false) {
+    const cx = toWorldX(quest.x);
+    const cy = toWorldY(quest.y);
+    const diameter = Math.max(22, CFG.CELL * questSize(quest) * elemScale());
+    const target = isLink ? findQuestById(quest.linked_quest) : null;
+    const shape = isLink ? "rsquare" : shapeOf(quest, chapter);
+    const d = shapePathD(shape, diameter / 2);
+
+    const g = document.createElementNS(NS, "g");
+    g.setAttribute("transform", `translate(${cx} ${cy})`);
+
+    const shapeEl = document.createElementNS(NS, "path");
+    shapeEl.setAttribute("d", d);
+    shapeEl.setAttribute("class", "questShape");
+    g.appendChild(shapeEl);
+
+    const ring = document.createElementNS(NS, "path");
+    ring.setAttribute("d", d);
+    ring.setAttribute("class", "selRing");
+    ring.setAttribute("transform", "scale(1.17)");
+    ring.style.display = "none";
+    g.appendChild(ring);
+
+    if (shapeRootEl) shapeRootEl.appendChild(g);
+
+    // 命中区（同时承担图标与悬停/拖拽）
+    const iconWrap = document.createElement("div");
+    iconWrap.className = "nodeIcon";
+    iconWrap.style.left = `${cx}px`;
+    iconWrap.style.top = `${cy}px`;
+    iconWrap.style.width = `${diameter}px`;
+    iconWrap.style.height = `${diameter}px`;
+    const iconId = isLink
+      ? normalizeItemId(quest.icon) || (target ? questIconId(target.quest) : "")
+      : questIconId(quest);
+    iconWrap.appendChild(createIconInner(iconId, Math.max(14, Math.round(diameter * CFG.ICON_SCALE))));
+    if (isLink) iconWrap.classList.add("linkIcon");
+    el.nodesLayer.appendChild(iconWrap);
+
+    // 标题
+    const label = document.createElement("div");
+    label.className = "nodeLabel";
+    if (isLink) label.classList.add("linkLabel");
+    label.innerHTML = parseMc(isLink
+      ? (target ? questTitle(target.quest) : "跳转链接（目标不存在）")
+      : questTitle(quest));
+    label.style.left = `${cx}px`;
+    label.style.top = `${cy + diameter / 2 + 5}px`;
+    el.labelsLayer.appendChild(label);
+
+    view.set(quest.id, { quest, g, shapeEl, ring, iconWrap, label, diameter, cx, cy });
+
+    iconWrap.addEventListener("pointerdown", (event) => startQuestDrag(event, quest));
+    iconWrap.addEventListener("pointerenter", (event) => {
+      shapeEl.classList.add("hoverShape");
+      scheduleTooltip(isLink && target ? target.quest : quest, event);
     });
-    el.nodesLayer.appendChild(node);
+    iconWrap.addEventListener("pointermove", (event) => moveTooltip(event));
+    iconWrap.addEventListener("pointerleave", () => {
+      shapeEl.classList.remove("hoverShape");
+      hideTooltip();
+    });
+    // 单击只选中，双击才跳到目标任务（避免误触）
+    if (isLink) {
+      iconWrap.title = "双击打开目标任务";
+      iconWrap.addEventListener("dblclick", () => {
+        if (!lastDragMoved) jumpToQuest(quest.linked_quest);
+      });
+    }
   }
 
-  function drawLink(from, to, hidden) {
-    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-    line.setAttribute("x1", toWorldX(from.x));
-    line.setAttribute("y1", toWorldY(from.y));
-    line.setAttribute("x2", toWorldX(to.x));
-    line.setAttribute("y2", toWorldY(to.y));
-    line.setAttribute("class", `linkLine${hidden ? " hiddenLine" : ""}`);
-    el.links.appendChild(line);
+  function updateLines() {
+    for (const line of viewLines) {
+      const a = pointOf(line.from);
+      const b = pointOf(line.to);
+      line.el.setAttribute("x1", a.x);
+      line.el.setAttribute("y1", a.y);
+      line.el.setAttribute("x2", b.x);
+      line.el.setAttribute("y2", b.y);
+    }
   }
 
-  function beginQuestDrag(event) {
+  function pointOf(quest) {
+    return { x: toWorldX(quest.x), y: toWorldY(quest.y) };
+  }
+
+  /* ================= 选中与拖动 ================= */
+  function selectQuest(id) {
+    if (state.selectedQuestId === id) return;
+    state.selectedQuestId = id;
+    applySelectionStyles();
+    renderInspector();
+    updateButtons();
+  }
+
+  function applySelectionStyles() {
+    const selected = state.selectedQuestId;
+    for (const [id, rec] of view) {
+      const on = id === selected;
+      rec.shapeEl.classList.toggle("selShape", on);
+      rec.ring.style.display = on ? "" : "none";
+      rec.label.classList.toggle("selLabel", on);
+    }
+    for (const line of viewLines) {
+      const on = Boolean(selected) && (line.from.id === selected || line.to.id === selected);
+      line.el.classList.toggle("activeLine", on);
+    }
+  }
+
+  let lastDragMoved = false;
+
+  function startQuestDrag(event, quest) {
     if (event.button !== 0) return;
     event.stopPropagation();
-    const quest = selectedOrById(event.currentTarget.dataset.id);
-    state.selectedQuestId = quest.id;
+    hideTooltip();
+    selectQuest(quest.id);
+    lastDragMoved = false;
+
     const startX = event.clientX;
     const startY = event.clientY;
     const ox = SNBT.asNumber(quest.x, 0);
     const oy = SNBT.asNumber(quest.y, 0);
-    event.currentTarget.setPointerCapture(event.pointerId);
+    let moved = false;
+
     const move = (e) => {
-      const dx = (e.clientX - startX) / state.zoom / GRID;
-      const dy = (e.clientY - startY) / state.zoom / GRID;
+      const dx = (e.clientX - startX) / state.zoom / CFG.CELL;
+      const dy = (e.clientY - startY) / state.zoom / CFG.CELL;
+      if (!moved && Math.abs(dx) < 0.02 && Math.abs(dy) < 0.02) return;
+      moved = true;
       quest.x = SNBT.number(roundStep(ox + dx), "d");
       quest.y = SNBT.number(roundStep(oy + dy), "d");
-      markDirty(state.selectedChapter);
-      renderCanvas();
-      renderInspector();
+      refreshQuestGeometry(quest);
     };
+
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      lastDragMoved = moved;
+      if (moved) commit("已移动任务，记得保存");
     };
+
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
   }
 
+  // 打开目标所在的章节，并把目标任务放到视野中间
+  function jumpToQuest(id) {
+    const found = findQuestById(id);
+    if (!found) {
+      setStatus("跳转目标不存在：任务可能已被删除", true);
+      return;
+    }
+    if (state.selectedChapter !== found.chapter) selectChapter(found.chapter);
+    state.selectedQuestId = found.quest.id;
+    applySelectionStyles();
+    renderInspector();
+    updateButtons();
+    const record = view.get(found.quest.id);
+    const wx = record ? record.cx : toWorldX(found.quest.x);
+    const wy = record ? record.cy : toWorldY(found.quest.y);
+    state.panX = el.viewport.clientWidth / 2 - wx * state.zoom;
+    state.panY = el.viewport.clientHeight / 2 - wy * state.zoom;
+    applyTransform();
+    setStatus(`已跳转到「${plainText(questTitle(found.quest))}」`);
+  }
+
+  // 拖动时只更新位置，避免整块重绘造成图标闪烁
+  function refreshQuestGeometry(quest) {
+    const rec = view.get(quest.id);
+    if (!rec) return;
+    const cx = toWorldX(quest.x);
+    const cy = toWorldY(quest.y);
+    rec.g.setAttribute("transform", `translate(${cx} ${cy})`);
+    rec.iconWrap.style.left = `${cx}px`;
+    rec.iconWrap.style.top = `${cy}px`;
+    rec.label.style.left = `${cx}px`;
+    rec.label.style.top = `${cy + rec.diameter / 2 + 5}px`;
+    updateLines();
+
+    if (coordInputs && state.selectedQuestId === quest.id) {
+      coordInputs.x.value = String(SNBT.asNumber(quest.x, 0));
+      coordInputs.y.value = String(SNBT.asNumber(quest.y, 0));
+    }
+  }
+
   function beginPan(event) {
-    if (event.button !== 0 || event.target !== el.viewport) return;
-    el.viewport.classList.add("dragging");
+    if (event.button !== 0) return;
+    if (event.target.closest && event.target.closest(".nodeIcon")) return;
+    el.viewport.classList.add("panning");
     const startX = event.clientX;
     const startY = event.clientY;
     const ox = state.panX;
     const oy = state.panY;
+    let panned = false;
+
     const move = (e) => {
+      if (!panned && Math.abs(e.clientX - startX) < 3 && Math.abs(e.clientY - startY) < 3) return;
+      panned = true;
       state.panX = ox + e.clientX - startX;
       state.panY = oy + e.clientY - startY;
       applyTransform();
     };
     const up = () => {
-      el.viewport.classList.remove("dragging");
+      el.viewport.classList.remove("panning");
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      // 点击空白处取消选中
+      if (!panned && state.selectedQuestId) {
+        state.selectedQuestId = null;
+        applySelectionStyles();
+        renderInspector();
+        updateButtons();
+      }
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
   }
 
-  function renderInspector() {
+  function onWheel(event) {
+    event.preventDefault();
+    zoomAt(event.deltaY < 0 ? 1.12 : 1 / 1.12, event.clientX, event.clientY);
+  }
+
+  function zoomAt(factor, clientX, clientY) {
+    const rect = el.viewport.getBoundingClientRect();
+    const mx = (clientX ?? rect.left + rect.width / 2) - rect.left;
+    const my = (clientY ?? rect.top + rect.height / 2) - rect.top;
+    const old = state.zoom;
+    const next = Math.min(3, Math.max(0.18, old * factor));
+    if (next === old) return;
+    state.panX = mx - (mx - state.panX) * (next / old);
+    state.panY = my - (my - state.panY) * (next / old);
+    state.zoom = next;
+    applyTransform();
+  }
+
+  function applyTransform() {
+    el.world.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
+    el.zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
+
+    const cell = CFG.CELL * state.zoom;
+    const big = cell * 4;
+    const wrap = (v, m) => ((v % m) + m) % m;
+    el.gridLayer.style.backgroundSize = `${big}px ${big}px, ${big}px ${big}px, ${cell}px ${cell}px, ${cell}px ${cell}px`;
+    const bx = wrap(state.panX, big);
+    const by = wrap(state.panY, big);
+    const sx = wrap(state.panX, cell);
+    const sy = wrap(state.panY, cell);
+    el.gridLayer.style.backgroundPosition = `${bx}px ${by}px, ${bx}px ${by}px, ${sx}px ${sy}px, ${sx}px ${sy}px`;
+  }
+
+  // 顶栏纹理状态 + 未索引时的提示条
+  function updateAssetState() {
+    const res = window.MCResources;
+    const count = res ? res.index.size : 0;
+    el.textureBadge.textContent = count ? `纹理 ${count.toLocaleString()}` : "纹理：未索引";
+    el.textureBadge.classList.toggle("ready", count > 0);
+    el.textureBadge.title = count
+      ? `已索引 ${count} 张整合包纹理（${res.stats.jars} 个 jar、${res.stats.zips} 个资源包 zip、${res.stats.packs} 个 paxi 资源包、${res.stats.files} 个文件夹纹理）`
+      : "未索引整合包纹理：章节背景图与模组物品图标会显示为占位，点「打开整合包」解决";
+    el.assetHint.classList.toggle("hidden", count > 0 || !state.selectedChapter);
+  }
+
+  // 装饰图在世界里的包围盒（旋转图按对角半径取）
+  function imageBounds(image) {
+    const width = Math.max(8, SNBT.asNumber(image.width, 1) * CFG.CELL * elemScale());
+    const height = Math.max(8, SNBT.asNumber(image.height, 1) * CFG.CELL * elemScale());
+    const cx = toWorldX(image.x);
+    const cy = toWorldY(image.y);
+    if (!SNBT.asNumber(image.rotation, 0)) {
+      return { minX: cx - width / 2, maxX: cx + width / 2, minY: cy - height / 2, maxY: cy + height / 2 };
+    }
+    const radius = Math.hypot(width, height) / 2;
+    return { minX: cx - radius, maxX: cx + radius, minY: cy - radius, maxY: cy + radius };
+  }
+
+  function fitChapter() {
     const chapter = state.selectedChapter;
-    el.inspectorContent.textContent = "";
-    if (!chapter) {
-      el.inspectorContent.innerHTML = '<p class="empty">载入 `config/ftbquests/quests` 后选择章节或任务。</p>';
+    const nodes = [...(chapter?.quests || []), ...(chapter?.quest_links || [])];
+    const images = chapter?.images || [];
+    if (!nodes.length && !images.length) {
+      state.zoom = 1;
+      state.panX = el.viewport.clientWidth / 2 - CFG.CENTER;
+      state.panY = el.viewport.clientHeight / 2 - CFG.CENTER;
+      applyTransform();
       return;
     }
+
+    // 任务节点、跳转链接和装饰图都要纳入，否则图片会被裁到视野外
+    const boxes = [];
+    for (const node of nodes) {
+      const x = toWorldX(node.x);
+      const y = toWorldY(node.y);
+      const radius = Math.max(22, CFG.CELL * questSize(node) * elemScale()) / 2;
+      boxes.push({ minX: x - radius, maxX: x + radius, minY: y - radius, maxY: y + radius });
+    }
+    for (const image of images) boxes.push(imageBounds(image));
+
+    const minX = Math.min(...boxes.map((box) => box.minX)) - 90;
+    const maxX = Math.max(...boxes.map((box) => box.maxX)) + 90;
+    const minY = Math.min(...boxes.map((box) => box.minY)) - 70;
+    const maxY = Math.max(...boxes.map((box) => box.maxY)) + 90;
+    const vw = el.viewport.clientWidth;
+    const vh = el.viewport.clientHeight;
+    const zoom = Math.min(1.6, Math.max(0.3, Math.min(vw / (maxX - minX), vh / (maxY - minY))));
+    state.zoom = zoom;
+    state.panX = (vw - (minX + maxX) * zoom) / 2;
+    state.panY = (vh - (minY + maxY) * zoom) / 2;
+    applyTransform();
+  }
+
+  function onViewportDoubleClick(event) {
+    if (!state.selectedChapter) return;
+    if (event.target.closest && event.target.closest(".nodeIcon")) return;
+    const rect = el.viewport.getBoundingClientRect();
+    const wx = (event.clientX - rect.left - state.panX) / state.zoom;
+    const wy = (event.clientY - rect.top - state.panY) / state.zoom;
+    addQuestAt((wx - CFG.CENTER) / CFG.CELL, (wy - CFG.CENTER) / CFG.CELL);
+  }
+
+  function onKeyDown(event) {
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+
+    if (event.key === "Delete" || event.key === "Backspace") {
+      if (selectedQuest()) { event.preventDefault(); deleteQuest(); }
+    } else if (event.key.toLowerCase() === "n") {
+      event.preventDefault(); addQuest();
+    } else if (event.key.toLowerCase() === "f") {
+      event.preventDefault(); fitChapter();
+    } else if (event.key === "Escape") {
+      state.selectedQuestId = null;
+      applySelectionStyles();
+      renderInspector();
+      updateButtons();
+    }
+  }
+
+  /* ================= 形状 ================= */
+  function shapeOf(quest, chapter) {
+    const raw = quest.shape || chapter?.default_quest_shape || state.data?.default_quest_shape || "";
+    const value = String(raw).trim();
+    return value && value !== "" ? value : "circle";
+  }
+
+  function questSize(quest) {
+    return Math.max(0.4, SNBT.asNumber(quest.size, 1));
+  }
+
+  // FTB 里元素宽 = bs × size，而坐标间距按 bs + bp 计算：
+  // bs = zoom × 1.5，bp = zoom × quest_spacing / 4，所以元素总比"一格"小
+  function elemScale() {
+    return 1.5 / (1.5 + state.questSpacing / 4);
+  }
+
+  function shapePathD(shape, r) {
+    switch (shape) {
+      case "square":
+        return `M ${-r} ${-r} L ${r} ${-r} L ${r} ${r} L ${-r} ${r} Z`;
+      case "rsquare": {
+        const c = r * 0.3;
+        return `M ${-r + c} ${-r} L ${r - c} ${-r} Q ${r} ${-r} ${r} ${-r + c} L ${r} ${r - c} Q ${r} ${r} ${r - c} ${r} L ${-r + c} ${r} Q ${-r} ${r} ${-r} ${r - c} L ${-r} ${-r + c} Q ${-r} ${-r} ${-r + c} ${-r} Z`;
+      }
+      case "diamond":
+        return `M 0 ${-r} L ${r} 0 L 0 ${r} L ${-r} 0 Z`;
+      case "hexagon": {
+        const w = r * 0.866;
+        return `M 0 ${-r} L ${w} ${-r / 2} L ${w} ${r / 2} L 0 ${r} L ${-w} ${r / 2} L ${-w} ${-r / 2} Z`;
+      }
+      case "octagon": {
+        const c = r * 0.4142;
+        return `M ${-c} ${-r} L ${c} ${-r} L ${r} ${-c} L ${r} ${c} L ${c} ${r} L ${-c} ${r} L ${-r} ${c} L ${-r} ${-c} Z`;
+      }
+      case "circle":
+      default:
+        return `M ${-r} 0 A ${r} ${r} 0 1 0 ${r} 0 A ${r} ${r} 0 1 0 ${-r} 0 Z`;
+    }
+  }
+
+  /* ================= 工具提示（FTB 风格任务详情） ================= */
+  function scheduleTooltip(quest, event) {
+    clearTimeout(tooltipTimer);
+    tooltipTimer = setTimeout(() => showTooltip(quest, event), 130);
+  }
+
+  function showTooltip(quest, event) {
+    const box = el.tooltip;
+    box.textContent = "";
+
+    const title = document.createElement("div");
+    title.className = "ttTitle";
+    title.innerHTML = parseMc(quest.title || "未命名任务");
+    box.appendChild(title);
+
+    if (quest.subtitle) {
+      const sub = document.createElement("div");
+      sub.className = "ttSub";
+      sub.innerHTML = parseMc(quest.subtitle);
+      box.appendChild(sub);
+    }
+
+    const desc = (quest.description || []).join("\n").trim();
+    if (desc) {
+      const descEl = document.createElement("div");
+      descEl.className = "ttDesc";
+      descEl.innerHTML = parseMc(desc).replace(/\{@pagebreak\}/g, "<br>");
+      box.appendChild(descEl);
+    }
+
+    const tasks = quest.tasks || [];
+    if (tasks.length) {
+      box.appendChild(tooltipSection("任务"));
+      for (const task of tasks) {
+        box.appendChild(tooltipRow(entryIconId(task), taskText(task), ""));
+      }
+    }
+
+    const rewards = quest.rewards || [];
+    if (rewards.length) {
+      box.appendChild(tooltipSection("奖励"));
+      for (const reward of rewards) {
+        box.appendChild(tooltipRow(entryIconId(reward), rewardText(reward), ""));
+      }
+    }
+
+    const hint = document.createElement("div");
+    hint.className = "ttHint";
+    hint.textContent = "拖动移动位置 · 右侧面板可编辑";
+    box.appendChild(hint);
+
+    box.classList.remove("hidden");
+    moveTooltip(event);
+  }
+
+  function tooltipSection(text) {
+    const div = document.createElement("div");
+    div.className = "ttSection";
+    div.textContent = text;
+    return div;
+  }
+
+  function tooltipRow(iconId, text, extra) {
+    const row = document.createElement("div");
+    row.className = "ttRow";
+    const iconBox = document.createElement("span");
+    iconBox.className = "ttIconBox";
+    iconBox.appendChild(createIconInner(iconId, 16));
+    const label = document.createElement("span");
+    label.innerHTML = parseMc(text);
+    row.append(iconBox, label);
+    if (extra) {
+      const extraEl = document.createElement("span");
+      extraEl.className = "ttCount";
+      extraEl.textContent = extra;
+      row.appendChild(extraEl);
+    }
+    return row;
+  }
+
+  function moveTooltip(event) {
+    const box = el.tooltip;
+    if (box.classList.contains("hidden")) return;
+    const rect = box.getBoundingClientRect();
+    let left = event.clientX + 18;
+    let top = event.clientY + 14;
+    if (left + rect.width > window.innerWidth - 10) left = event.clientX - rect.width - 18;
+    if (top + rect.height > window.innerHeight - 10) top = Math.max(10, window.innerHeight - rect.height - 10);
+    box.style.left = `${Math.max(10, left)}px`;
+    box.style.top = `${top}px`;
+  }
+
+  function hideTooltip() {
+    clearTimeout(tooltipTimer);
+    el.tooltip.classList.add("hidden");
+  }
+
+  /* ================= 属性面板 ================= */
+  function renderInspector() {
+    el.inspectorContent.textContent = "";
+    const chapter = state.selectedChapter;
     const quest = selectedQuest();
-    el.inspectorContent.append(
-      heading("章节"),
-      field("文件", input(chapter.__path, null, true)),
-      field("章节 ID", input(chapter.id, (v) => setValue(chapter, "id", v))),
-      field("文件名", input(chapter.filename || chapter.__name, (v) => setValue(chapter, "filename", v))),
-      field("标题", input(chapter.title || "", (v) => setValue(chapter, "title", v))),
-      field("图标", input(iconText(chapter.icon || ""), (v) => setValue(chapter, "icon", v))),
-      field("分组", select(chapter.group || "", state.groups.map((g) => [g.id, `${stripCodes(g.title || g.id)} (${g.id})`]), (v) => setValue(chapter, "group", v))),
-      meta(`${(chapter.quests || []).length} 个任务，${(chapter.images || []).length} 个装饰图像，${(chapter.quest_links || []).length} 个跳转链接`)
+    const link = quest ? null : selectedLink();
+    el.inspectorTarget.textContent = quest ? "任务" : link ? "跳转链接" : chapter ? "章节" : "—";
+
+    if (!chapter) {
+      const empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "载入任务书后，在这里编辑章节与任务属性。";
+      el.inspectorContent.appendChild(empty);
+      return;
+    }
+
+    el.inspectorContent.appendChild(buildChapterPanel(chapter));
+    if (quest) el.inspectorContent.appendChild(buildQuestPanel(quest, chapter));
+    if (link) el.inspectorContent.appendChild(buildLinkPanel(link));
+  }
+
+  function buildChapterPanel(chapter) {
+    const { panel, body } = makePanel("章节属性");
+
+    body.appendChild(field("章节标题（支持 & 颜色代码）",
+      textInput(chapter.title || "", (v) => setValue(chapter, "title", v))));
+    body.appendChild(field("章节副标题",
+      textInput(chapter.subtitle || "", (v) => setValue(chapter, "subtitle", v))));
+    body.appendChild(field("文件名（filename）",
+      textInput(chapter.filename || "", (v) => setValue(chapter, "filename", v))));
+
+    const iconRow = document.createElement("div");
+    iconRow.className = "field";
+    const iconLabel = document.createElement("label");
+    iconLabel.textContent = "章节图标（物品 ID）";
+    iconRow.appendChild(iconLabel);
+    iconRow.appendChild(iconEditor(normalizeItemId(chapter.icon), 30, (id) => setValue(chapter, "icon", id)));
+    body.appendChild(iconRow);
+
+    const groupOptions = [["", "（未分组）"]].concat(
+      state.groups.map((g) => [idText(g.id), `${plainText(g.title || idText(g.id))} (${idText(g.id)})`])
     );
-    if (!quest) return;
-    el.inspectorContent.append(heading("任务"));
-    const shapeOptions = ["", "circle", "square", "rsquare", "diamond", "hexagon", "octagon"].map((v) => [v, v || "默认"]);
-    el.inspectorContent.append(
-      field("任务 ID", input(quest.id, (v) => setQuestId(quest, v))),
-      field("标题", input(quest.title || "", (v) => setValue(quest, "title", v))),
-      field("副标题", input(quest.subtitle || "", (v) => setValue(quest, "subtitle", v))),
-      field("图标", input(iconText(quest.icon || ""), (v) => setValue(quest, "icon", v))),
-      row(
-        field("X", input(SNBT.asNumber(quest.x, 0), (v) => setNumber(quest, "x", v, "d"), false, "number", "0.25")),
-        field("Y", input(SNBT.asNumber(quest.y, 0), (v) => setNumber(quest, "y", v, "d"), false, "number", "0.25"))
-      ),
-      row(
-        field("大小", input(SNBT.asNumber(quest.size, 1), (v) => setNumber(quest, "size", v, "d"), false, "number", "0.25")),
-        field("形状", select(quest.shape || "", shapeOptions, (v) => setMaybe(quest, "shape", v)))
-      ),
-      field("依赖任务 ID（每行一个）", textarea((quest.dependencies || []).join("\n"), (v) => setArrayLines(quest, "dependencies", v))),
-      field("描述（每行一段）", textarea((quest.description || []).join("\n"), (v) => setArrayLines(quest, "description", v))),
-      field("任务条件 SNBT", textarea(SNBT.stringify(quest.tasks || []), (v) => setParsed(quest, "tasks", v))),
-      field("奖励 SNBT", textarea(SNBT.stringify(quest.rewards || []), (v) => setParsed(quest, "rewards", v))),
-      field("隐藏依赖线", checkbox(Boolean(quest.hide_dependency_lines), (v) => setMaybe(quest, "hide_dependency_lines", v))),
-      meta(`任务：${(quest.tasks || []).map((t) => t.type || "unknown").join(", ") || "无"}；奖励：${(quest.rewards || []).map((r) => r.type || "unknown").join(", ") || "无"}`)
+    body.appendChild(field("章节分组", selectInput(chapter.group || "", groupOptions, (v) => setMaybe(chapter, "group", v))));
+
+    const row = document.createElement("div");
+    row.className = "row";
+    row.append(
+      field("默认形状", selectInput(String(chapter.default_quest_shape || ""), SHAPES, (v) => setMaybe(chapter, "default_quest_shape", v))),
+      field("排序 order_index", numberInput(SNBT.asNumber(chapter.order_index, 0), (v) => setNumber(chapter, "order_index", v, ""), 1))
     );
+    body.appendChild(row);
+
+    body.appendChild(checkField("默认隐藏依赖线", Boolean(chapter.default_hide_dependency_lines),
+      (v) => setMaybe(chapter, "default_hide_dependency_lines", v)));
+
+    body.appendChild(field("文件路径", textInput(chapter.__path || "", null, { readonly: true })));
+
+    const meta = document.createElement("div");
+    meta.className = "inlineMeta";
+    meta.textContent = `${(chapter.quests || []).length} 个任务 · ${(chapter.images || []).length} 张装饰图 · ${(chapter.quest_links || []).length} 个跳转链接`;
+    body.appendChild(meta);
+
+    return panel;
   }
 
-  function heading(text) {
-    const div = document.createElement("div");
-    div.className = "subhead";
-    div.textContent = text;
-    return div;
+  function buildQuestPanel(quest, chapter) {
+    const { panel, body } = makePanel(`任务属性 · ${quest.id}`);
+    coordInputs = null;
+
+    body.appendChild(field("任务 ID", textInput(quest.id || "", (v) => setQuestId(quest, v))));
+    body.appendChild(field("标题", textInput(quest.title || "", (v) => setValue(quest, "title", v))));
+    body.appendChild(field("副标题", textInput(quest.subtitle || "", (v) => setValue(quest, "subtitle", v))));
+
+    const iconField = document.createElement("div");
+    iconField.className = "field";
+    const iconLabel = document.createElement("label");
+    iconLabel.textContent = "图标（物品 ID，留空则用首个任务物品）";
+    iconField.append(iconLabel, iconEditor(normalizeItemId(quest.icon), 30, (id) => setValue(quest, "icon", id)));
+    body.appendChild(iconField);
+
+    const posRow = document.createElement("div");
+    posRow.className = "row";
+    const xInput = numberInput(SNBT.asNumber(quest.x, 0), (v) => setNumber(quest, "x", v, "d"), 0.25);
+    const yInput = numberInput(SNBT.asNumber(quest.y, 0), (v) => setNumber(quest, "y", v, "d"), 0.25);
+    posRow.append(field("X 坐标", xInput), field("Y 坐标", yInput));
+    body.appendChild(posRow);
+    coordInputs = { x: xInput, y: yInput };
+
+    const sizeRow = document.createElement("div");
+    sizeRow.className = "row";
+    sizeRow.append(
+      field("大小 size", numberInput(SNBT.asNumber(quest.size, 1), (v) => setNumber(quest, "size", v, "d"), 0.25)),
+      field("形状", selectInput(String(quest.shape || ""), SHAPES, (v) => setMaybe(quest, "shape", v)))
+    );
+    body.appendChild(sizeRow);
+
+    body.appendChild(checkField("隐藏依赖线", Boolean(quest.hide_dependency_lines),
+      (v) => setMaybe(quest, "hide_dependency_lines", v)));
+
+    body.appendChild(field("依赖任务 ID（每行一个）",
+      textareaInput((quest.dependencies || []).join("\n"), (v) => setArrayLines(quest, "dependencies", v), 3)));
+
+    body.appendChild(field("描述（每行一段，支持 & 颜色代码）",
+      textareaInput((quest.description || []).join("\n"), (v) => setArrayLines(quest, "description", v, true), 4)));
+
+    // 任务条件
+    body.appendChild(makeEntriesBlock("任务条件", quest.tasks || [], "task", (value) =>
+      setParsed(quest, "tasks", value)));
+
+    // 奖励
+    body.appendChild(makeEntriesBlock("奖励", quest.rewards || [], "reward", (value) =>
+      setParsed(quest, "rewards", value)));
+
+    return panel;
   }
 
-  function meta(text) {
-    const div = document.createElement("div");
-    div.className = "inlineMeta";
-    div.textContent = text;
-    return div;
+  function makeEntriesBlock(title, entries, kind, onEdit) {
+    const wrap = document.createElement("div");
+    wrap.className = "field";
+
+    const label = document.createElement("label");
+    label.textContent = `${title}（${entries.length}）`;
+    wrap.appendChild(label);
+
+    const list = document.createElement("div");
+    list.className = "entryList";
+    if (!entries.length) {
+      const none = document.createElement("div");
+      none.className = "inlineMeta";
+      none.textContent = "（暂无）";
+      list.appendChild(none);
+    } else {
+      for (const entry of entries) {
+        const row = document.createElement("div");
+        row.className = "entryRow";
+        const iconBox = document.createElement("div");
+        iconBox.className = "entryIcon";
+        iconBox.appendChild(createIconInner(entryIconId(entry), 20));
+        const text = document.createElement("div");
+        text.className = "entryText";
+        text.innerHTML = parseMc(kind === "task" ? taskText(entry) : rewardText(entry));
+        const type = document.createElement("div");
+        type.className = "entryType";
+        type.textContent = String(entry.type || "?");
+        row.append(iconBox, text, type);
+        list.appendChild(row);
+      }
+    }
+    wrap.appendChild(list);
+
+    const details = document.createElement("details");
+    details.className = "snbtBox";
+    const summary = document.createElement("summary");
+    summary.textContent = `编辑 ${title} SNBT`;
+    details.appendChild(summary);
+    const inner = document.createElement("div");
+    inner.className = "field";
+    inner.appendChild(textareaInput(SNBT.stringify(entries), (v) => {
+      try {
+        onEdit(v);
+      } catch (error) {
+        setStatus(error.message, true);
+      }
+    }, 6));
+    details.appendChild(inner);
+    wrap.appendChild(details);
+
+    return wrap;
   }
 
-  function row(a, b) {
-    const div = document.createElement("div");
-    div.className = "row";
-    div.append(a, b);
-    return div;
+  function makePanel(titleText) {
+    const panel = document.createElement("div");
+    panel.className = "panel";
+    const head = document.createElement("div");
+    head.className = "panelHead";
+    head.textContent = titleText;
+    const body = document.createElement("div");
+    body.className = "panelBody";
+    panel.append(head, body);
+    return { panel, body };
   }
 
   function field(labelText, control) {
@@ -374,24 +1364,34 @@
     return wrap;
   }
 
-  function input(value, onChange, disabled, type, step) {
+  function textInput(value, onChange, options) {
     const control = document.createElement("input");
-    control.type = type || "text";
-    if (step) control.step = step;
-    control.value = value == null ? "" : value;
-    control.disabled = Boolean(disabled);
+    control.type = "text";
+    control.value = value == null ? "" : String(value);
+    if (options?.readonly) control.readOnly = true;
+    if (options?.placeholder) control.placeholder = options.placeholder;
     if (onChange) control.addEventListener("change", () => onChange(control.value));
     return control;
   }
 
-  function textarea(value, onChange) {
-    const control = document.createElement("textarea");
-    control.value = value == null ? "" : value;
+  function numberInput(value, onChange, step) {
+    const control = document.createElement("input");
+    control.type = "number";
+    if (step) control.step = String(step);
+    control.value = value == null ? "" : String(value);
     control.addEventListener("change", () => onChange(control.value));
     return control;
   }
 
-  function select(value, options, onChange) {
+  function textareaInput(value, onChange, rows) {
+    const control = document.createElement("textarea");
+    control.value = value == null ? "" : String(value);
+    if (rows) control.rows = rows;
+    control.addEventListener("change", () => onChange(control.value));
+    return control;
+  }
+
+  function selectInput(value, options, onChange) {
     const control = document.createElement("select");
     for (const [key, label] of options) {
       const option = document.createElement("option");
@@ -404,70 +1404,122 @@
     return control;
   }
 
-  function checkbox(value, onChange) {
-    const control = document.createElement("input");
-    control.type = "checkbox";
-    control.checked = value;
-    control.addEventListener("change", () => onChange(control.checked));
-    return control;
+  function checkField(labelText, value, onChange) {
+    const wrap = document.createElement("div");
+    wrap.className = "checkField";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = Boolean(value);
+    input.addEventListener("change", () => onChange(input.checked));
+    const label = document.createElement("label");
+    label.textContent = labelText;
+    label.addEventListener("click", () => input.click());
+    wrap.append(input, label);
+    return wrap;
   }
 
+  function iconEditor(currentId, px, onCommit) {
+    const wrap = document.createElement("div");
+    wrap.className = "iconRow";
+    const preview = document.createElement("div");
+    preview.className = "iconPreview";
+    const paint = (id) => {
+      preview.textContent = "";
+      preview.appendChild(createIconInner(id, px - 4));
+    };
+    paint(currentId);
+    const input = textInput(currentId, (v) => {
+      const id = v.trim();
+      paint(id);
+      onCommit(id);
+    }, { placeholder: "minecraft:apple" });
+    wrap.append(preview, input);
+    return wrap;
+  }
+
+  /* ================= 编辑动作 ================= */
   function setValue(target, key, value) {
-    if (value === "") delete target[key];
+    if (value === "" || value == null) delete target[key];
     else target[key] = value;
-    afterEdit();
+    commit("已修改，记得保存");
+  }
+
+  function setMaybe(target, key, value) {
+    if (value === "" || value === false || value == null) delete target[key];
+    else target[key] = value;
+    commit("已修改，记得保存");
+  }
+
+  function setNumber(target, key, value, suffix) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return;
+    target[key] = SNBT.number(num, suffix);
+    commit("已修改，记得保存");
+  }
+
+  function setArrayLines(target, key, value, keepBlank) {
+    let arr = String(value).split(/\r?\n/).map((line) => line.trim());
+    if (keepBlank) {
+      while (arr.length && !arr[arr.length - 1]) arr.pop();
+      while (arr.length && !arr[0]) arr.shift();
+    } else {
+      arr = arr.filter(Boolean);
+    }
+    if (arr.length) target[key] = arr;
+    else delete target[key];
+    commit("已修改，记得保存");
+  }
+
+  function setParsed(target, key, value) {
+    const text = String(value).trim();
+    target[key] = text ? SNBT.parse(text) : [];
+    commit("已修改，记得保存");
+    renderInspector();
   }
 
   function setQuestId(quest, value) {
     const oldId = quest.id;
-    if (!value || value === oldId) return;
-    quest.id = value;
+    const nextId = String(value || "").trim();
+    if (!nextId || nextId === oldId) return;
+    if ((state.selectedChapter?.quests || []).some((item) => item !== quest && item.id === nextId)) {
+      setStatus(`任务 ID「${nextId}」已被占用`, true);
+      return;
+    }
+    quest.id = nextId;
     for (const item of state.selectedChapter?.quests || []) {
-      if (item.dependencies) item.dependencies = item.dependencies.map((id) => id === oldId ? value : id);
+      if (item.dependencies) item.dependencies = item.dependencies.map((id) => (id === oldId ? nextId : id));
     }
-    state.selectedQuestId = value;
-    afterEdit();
+    state.selectedQuestId = nextId;
+    commit("任务 ID 已修改，依赖已同步");
+    renderInspector();
   }
 
-  function setMaybe(target, key, value) {
-    if (value === "" || value === false) delete target[key];
-    else target[key] = value;
-    afterEdit();
-  }
-
-  function setNumber(target, key, value, suffix) {
-    target[key] = SNBT.number(Number(value), suffix);
-    afterEdit();
-  }
-
-  function setArrayLines(target, key, value) {
-    const arr = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-    if (arr.length) target[key] = arr;
-    else delete target[key];
-    afterEdit();
-  }
-
-  function setParsed(target, key, value) {
-    try {
-      target[key] = SNBT.parse(value);
-      afterEdit();
-    } catch (error) {
-      setStatus(error.message, true);
-    }
-  }
-
-  function afterEdit() {
+  function commit(message) {
+    hideTooltip();
     markDirty(state.selectedChapter);
-    indexProject();
-    renderAll();
-    setStatus("已修改，记得保存");
+    renderCanvas();
+    renderChapterList();
+    renderHeader();
+    updateButtons();
+    if (message) setStatus(message);
   }
 
   function markDirty(chapter) {
     if (chapter?.__file) chapter.__file.dirty = true;
   }
 
+  /* ================= 任务增删 ================= */
   function addQuest() {
+    const chapter = state.selectedChapter;
+    if (!chapter) return;
+    // 找画布中心相对的空位
+    const rect = el.viewport.getBoundingClientRect();
+    const wx = (rect.width / 2 - state.panX) / state.zoom;
+    const wy = (rect.height / 2 - state.panY) / state.zoom;
+    addQuestAt((wx - CFG.CENTER) / CFG.CELL, (wy - CFG.CENTER) / CFG.CELL);
+  }
+
+  function addQuestAt(x, y) {
     const chapter = state.selectedChapter;
     if (!chapter) return;
     chapter.quests ||= [];
@@ -475,15 +1527,15 @@
       id: newId(),
       title: "新任务",
       subtitle: "",
-      x: SNBT.number(0, "d"),
-      y: SNBT.number(0, "d"),
+      x: SNBT.number(roundStep(x), "d"),
+      y: SNBT.number(roundStep(y), "d"),
       tasks: [{ id: newId(), type: "checkmark" }],
       rewards: []
     };
     chapter.quests.push(quest);
     state.selectedQuestId = quest.id;
-    afterEdit();
-    fitChapter();
+    commit("已新增任务，记得保存");
+    renderInspector();
   }
 
   function duplicateQuest() {
@@ -492,29 +1544,32 @@
     if (!chapter || !quest) return;
     const copy = SNBT.parse(SNBT.stringify(quest));
     copy.id = newId();
-    copy.title = `${copy.title || "任务"} 副本`;
+    copy.title = `${plainText(copy.title) || "任务"} 副本`;
     copy.x = SNBT.number(SNBT.asNumber(copy.x, 0) + 1, "d");
     copy.y = SNBT.number(SNBT.asNumber(copy.y, 0) + 1, "d");
     for (const task of copy.tasks || []) task.id = newId();
     for (const reward of copy.rewards || []) reward.id = newId();
     chapter.quests.push(copy);
     state.selectedQuestId = copy.id;
-    afterEdit();
+    commit("已复制任务，记得保存");
+    renderInspector();
   }
 
   function deleteQuest() {
     const chapter = state.selectedChapter;
     const quest = selectedQuest();
     if (!chapter || !quest) return;
-    if (!confirm(`删除任务 ${quest.title || quest.id}？依赖它的任务不会自动删除。`)) return;
+    if (!confirm(`删除任务「${plainText(quest.title) || quest.id}」？依赖它的任务不会被删除。`)) return;
     chapter.quests = (chapter.quests || []).filter((q) => q !== quest);
     for (const q of chapter.quests) {
       if (q.dependencies) q.dependencies = q.dependencies.filter((id) => id !== quest.id);
     }
     state.selectedQuestId = null;
-    afterEdit();
+    commit("已删除任务，记得保存");
+    renderInspector();
   }
 
+  /* ================= 保存 ================= */
   async function saveCurrent() {
     if (!state.selectedChapter?.__file) return;
     await saveFile(state.selectedChapter.__file);
@@ -522,6 +1577,7 @@
 
   async function saveAll() {
     const dirty = [...state.files.values()].filter((file) => file.dirty);
+    if (!dirty.length) return;
     for (const file of dirty) await saveFile(file);
     setStatus(`已保存 ${dirty.length} 个文件`);
   }
@@ -554,96 +1610,429 @@
     a.href = URL.createObjectURL(blob);
     a.download = name;
     a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 500);
-  }
-
-  function fitChapter() {
-    const chapter = state.selectedChapter;
-    if (!chapter || !(chapter.quests || []).length) return;
-    const xs = chapter.quests.map((q) => toWorldX(q.x));
-    const ys = chapter.quests.map((q) => toWorldY(q.y));
-    const minX = Math.min(...xs) - 160;
-    const maxX = Math.max(...xs) + 160;
-    const minY = Math.min(...ys) - 120;
-    const maxY = Math.max(...ys) + 120;
-    const vw = el.viewport.clientWidth;
-    const vh = el.viewport.clientHeight;
-    const zoom = Math.min(1.4, Math.max(0.35, Math.min(vw / (maxX - minX), vh / (maxY - minY))));
-    state.zoom = zoom;
-    state.panX = (vw - (minX + maxX) * zoom) / 2;
-    state.panY = (vh - (minY + maxY) * zoom) / 2;
-    el.zoomRange.value = Math.round(zoom * 100);
-    applyTransform();
-  }
-
-  function setZoom(value, syncRange = true) {
-    state.zoom = Math.min(2.2, Math.max(0.35, value));
-    if (syncRange) el.zoomRange.value = Math.round(state.zoom * 100);
-    applyTransform();
-  }
-
-  function applyTransform() {
-    el.world.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
+    setTimeout(() => URL.revokeObjectURL(a.href), 800);
   }
 
   function updateButtons() {
     const hasChapter = Boolean(state.selectedChapter);
     const hasQuest = Boolean(selectedQuest());
     el.saveCurrentBtn.disabled = !hasChapter;
-    el.saveAllBtn.disabled = ![...state.files.values()].some((file) => file.dirty);
     el.downloadCurrentBtn.disabled = !hasChapter;
+    el.saveAllBtn.disabled = ![...state.files.values()].some((file) => file.dirty);
     el.addQuestBtn.disabled = !hasChapter;
     el.duplicateQuestBtn.disabled = !hasQuest;
     el.deleteQuestBtn.disabled = !hasQuest;
   }
 
   function selectedQuest() {
-    return selectedOrById(state.selectedQuestId);
+    return (state.selectedChapter?.quests || []).find((quest) => quest.id === state.selectedQuestId) || null;
   }
 
-  function selectedOrById(id) {
-    return (state.selectedChapter?.quests || []).find((quest) => quest.id === id) || null;
+  function selectedLink() {
+    return (state.selectedChapter?.quest_links || []).find((link) => link.id === state.selectedQuestId) || null;
   }
 
-  function toWorldX(value) {
-    return CENTER + SNBT.asNumber(value, 0) * GRID;
+  function buildLinkPanel(link) {
+    const { panel, body } = makePanel("跳转链接");
+    const target = findQuestById(link.linked_quest);
+    const note = document.createElement("p");
+    note.className = "empty";
+    if (target) {
+      const where = target.chapter === state.selectedChapter ? "本章节" : `章节「${plainText(target.chapter.title || target.chapter.__name)}」`;
+      note.innerHTML = `双击画布上的这个节点会跳转到${where}的任务「${escapeHtml(plainText(questTitle(target.quest)))}」。单击只是选中，拖动节点可以调整它的位置。`;
+    } else {
+      note.textContent = `目标任务 ${String(link.linked_quest)} 已不存在（可能被删除）。`;
+    }
+    body.appendChild(note);
+    return panel;
   }
 
-  function toWorldY(value) {
-    return CENTER + SNBT.asNumber(value, 0) * GRID;
+  function escapeHtml(text) {
+    return String(text).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
   }
 
-  function roundStep(value) {
-    return Math.round(value * 4) / 4;
-  }
+  /* ================= 物品图标与名称 ================= */
+  const failedIcons = new Set();
 
-  function firstTaskItem(quest) {
-    const task = (quest.tasks || []).find((entry) => entry.item);
-    return task?.item;
-  }
-
-  function iconText(value) {
+  function normalizeItemId(value) {
     if (!value) return "";
-    if (typeof value === "string") return value;
-    if (value.id) return value.id;
-    if (value.tag?.Icon) return value.tag.Icon;
-    return JSON.stringify(value);
+    if (typeof value === "string") return value.trim();
+    if (typeof value === "object") {
+      if (value.id) return String(value.id).trim();
+      if (value.item) return normalizeItemId(value.item);
+    }
+    return "";
+  }
+
+  function textureUrls(id) {
+    const raw = normalizeItemId(id);
+    if (!raw) return [];
+    const parts = raw.split(":");
+    const ns = parts.length > 1 ? parts[0] : "minecraft";
+    const name = (parts.length > 1 ? parts[1] : parts[0]).replace(/^textures\//, "");
+    if (ns !== "minecraft") return [];
+    return [`${CFG.ASSET}item/${name}.png`, `${CFG.ASSET}block/${name}.png`];
+  }
+
+  // 本地整合包里物品贴图的候选 key（item/ 再 block/）
+  function localTextureKeys(id) {
+    const res = window.MCResources;
+    if (!res) return [];
+    const raw = normalizeItemId(id);
+    if (!raw) return [];
+    const parts = raw.split(":");
+    const ns = parts.length > 1 ? parts[0] : "minecraft";
+    const name = parts.length > 1 ? parts[1] : parts[0];
+    // name 含 "/" 视为直接贴图路径（如 ftblibrary:icons/accept_gray），原样作 key，
+    // 不再加 item/block 前缀——对应 FTB 内置图标与任意贴图引用
+    if (name.includes("/")) {
+      return [res.key(ns, name)];
+    }
+    return [res.key(ns, `item/${name}`), res.key(ns, `block/${name}`)];
+  }
+
+  function createIconInner(id, px) {
+    const raw = normalizeItemId(id);
+    const box = document.createElement("div");
+    box.style.cssText = `width:${px}px;height:${px}px;display:flex;align-items:center;justify-content:center;flex:0 0 auto;`;
+    fillPlaneIcon(box, raw, px);
+    enhanceWith3d(box, raw);
+    return box;
+  }
+
+  // 方块和带几何体的物品按模型画 3D 视图，替换掉平面贴图
+  function enhanceWith3d(box, id) {
+    const models = window.MCModel3D;
+    if (!models || !id || !window.MCResources) return;
+    // 直接贴图 key（含斜杠）不是物品模型，跳过 3D 渲染
+    if (normalizeItemId(id).includes("/")) return;
+    models.render(id).then((url) => {
+      if (!url || !box.isConnected) return;
+      const img = document.createElement("img");
+      img.style.cssText = "width:100%;height:100%;object-fit:contain;image-rendering:pixelated;";
+      img.src = url;
+      box.replaceChildren(img);
+    }).catch(() => {});
+  }
+
+  function fillPlaneIcon(box, raw, px) {
+    if (!raw || failedIcons.has(raw)) {
+      box.appendChild(fallbackIcon(raw, px));
+      return;
+    }
+
+    // 候选顺序：本地整合包纹理 -> 原版在线材质 -> 物品模型解析出的实际纹理
+    const res = window.MCResources;
+    const candidates = [];
+    if (res) {
+      for (const k of localTextureKeys(raw)) {
+        const resolved = res.resolveKey(k);
+        if (res.has(resolved)) candidates.push({ local: resolved });
+      }
+    }
+    for (const url of textureUrls(raw)) candidates.push({ remote: url });
+
+    const img = document.createElement("img");
+    img.style.cssText = "width:100%;height:100%;object-fit:contain;image-rendering:pixelated;";
+    img.decoding = "async";
+
+    let cursor = 0;
+    let triedModel = false;
+
+    const giveUp = () => {
+      failedIcons.add(raw);
+      img.remove();
+      if (!box.querySelector(".iconFallback, .iconMissing")) {
+        box.appendChild(fallbackIcon(raw, px));
+      }
+    };
+
+    // 本地/在线都找不到时，按物品模型 json 解析实际贴图：
+    // 原版方块（如 crafting_table）没有 item/block 单贴图，纹理名藏在模型里
+    const tryModel = () => {
+      if (triedModel || !res) { giveUp(); return; }
+      triedModel = true;
+      res.itemTexture(raw).then((modelKey) => {
+        if (!box.isConnected) return;
+        if (modelKey && res.has(modelKey)) {
+          candidates.push({ local: modelKey });
+          next();
+        } else {
+          giveUp();
+        }
+      }, () => giveUp());
+    };
+
+    const next = () => {
+      if (cursor >= candidates.length) {
+        tryModel();
+        return;
+      }
+      const candidate = candidates[cursor++];
+      if (candidate.local) {
+        res.blobUrl(candidate.local).then((url) => {
+          if (!url) { next(); return; }
+          img.onerror = next;
+          img.src = url;
+        }).catch(next);
+      } else {
+        img.onerror = next;
+        img.src = candidate.remote;
+      }
+    };
+
+    if (!candidates.length) {
+      if (res) {
+        box.appendChild(img);
+        tryModel();
+      } else {
+        box.appendChild(fallbackIcon(raw, px));
+      }
+      return;
+    }
+
+    box.appendChild(img);
+    next();
+  }
+
+  function fallbackIcon(id, px) {
+    if (!id) {
+      const missing = document.createElement("div");
+      missing.className = "iconMissing";
+      missing.style.fontSize = `${Math.max(10, Math.round(px * 0.7))}px`;
+      missing.textContent = "?";
+      return missing;
+    }
+    const div = document.createElement("div");
+    div.className = "iconFallback";
+    div.style.background = colorFor(id);
+    div.style.fontSize = `${Math.max(8, Math.round(px * 0.5))}px`;
+    div.textContent = shortLabel(id);
+    return div;
+  }
+
+  function chapterIconId(chapter) {
+    const icon = normalizeItemId(chapter.icon);
+    if (icon) return icon;
+    const task = (chapter.quests || []).find((quest) => questIconId(quest));
+    return task ? questIconId(task) : "";
+  }
+
+  // 对齐官方 FTB Quests 2001.4.22 的 TaskTypes 注册图标：任务无自定义 icon 时回退到第一个 task 类型的默认图标
+  const TASK_DEFAULT_ICONS = {
+    item: "minecraft:diamond",
+    custom: "ftblibrary:icons/color_hsb",
+    xp: "minecraft:experience_bottle",
+    dimension: "minecraft:nether_portal",
+    stat: "minecraft:iron_sword",
+    kill: "minecraft:diamond_sword",
+    location: "minecraft:compass",
+    checkmark: "ftblibrary:icons/accept_gray",
+    advancement: "minecraft:wheat",
+    observation: "ftblibrary:icons/art",
+    biome: "minecraft:oak_sapling",
+    structure: "minecraft:filled_map",
+    gamestage: "ftblibrary:icons/controller",
+    fluid: "minecraft:water_bucket",
+  };
+
+  function taskShortType(task) {
+    return String(task?.type || "").toLowerCase().replace(/^ftbquests:/, "");
+  }
+
+  function questIconId(quest) {
+    const icon = normalizeItemId(quest.icon);
+    if (icon) return icon;
+    const tasks = quest.tasks || [];
+    const withItem = tasks.find((entry) => normalizeItemId(entry.item));
+    if (withItem) return normalizeItemId(withItem.item);
+    for (const task of tasks) {
+      const def = TASK_DEFAULT_ICONS[taskShortType(task)];
+      if (def) return def;
+    }
+    return "";
+  }
+
+  function entryIconId(entry) {
+    const id = normalizeItemId(entry?.item) || normalizeItemId(entry?.icon);
+    if (id) return id;
+    return TASK_DEFAULT_ICONS[taskShortType(entry)] || "";
+  }
+
+  function itemName(id) {
+    const raw = normalizeItemId(id);
+    if (!raw) return "未知物品";
+    const parts = raw.split(":");
+    const ns = parts.length > 1 ? parts[0] : "minecraft";
+    const name = parts.length > 1 ? parts[1] : parts[0];
+    if (ns === "minecraft" && langTable) {
+      const keys = [`item.minecraft.${name}`, `block.minecraft.${name}`, `entity.minecraft.${name}`];
+      for (const key of keys) {
+        if (langTable[key]) return langTable[key];
+      }
+    }
+    return prettyId(raw);
+  }
+
+  function prettyId(id) {
+    const name = String(id).split(":").pop().replace(/_/g, " ");
+    return name.replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  }
+
+  function shortLabel(id) {
+    const name = String(id).split(":").pop().replace(/[^a-z0-9_]/gi, "");
+    return name.slice(0, 2).toUpperCase() || "?";
+  }
+
+  function colorFor(value) {
+    const text = String(value || "?");
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+    return `hsl(${hash % 360} 42% 38%)`;
+  }
+
+  /* ================= 任务 / 奖励文本 ================= */
+  function taskText(task) {
+    const type = String(task?.type || "");
+    const item = entryIconId(task);
+    const count = SNBT.asNumber(task?.count ?? task?.item?.count, 0);
+    switch (type) {
+      case "item":
+        return `收集 ${itemName(item)}${count > 1 ? ` ×${count}` : ""}`;
+      case "checkmark":
+        return "勾选确认";
+      case "advancement":
+        return `达成进度「${prettyId(task.advancement || "")}」`;
+      case "dimension":
+        return `进入维度 ${prettyId(task.dimension || "")}`;
+      case "biome":
+        return `到访生物群系 ${prettyId(task.biome || "")}`;
+      case "structure":
+        return `找到结构 ${prettyId(task.structure || "")}`;
+      case "kill":
+      case "kill_entity":
+        return `击杀 ${prettyId(task.entity || "")} ×${Math.max(1, SNBT.asNumber(task.count, 1))}`;
+      case "stat":
+        return `统计 ${prettyId(task.stat || "")} 达到 ${SNBT.asNumber(task.value, 0)}`;
+      case "xp":
+        return `获得 ${SNBT.asNumber(task.value ?? task.amount, 0)} 点经验`;
+      case "level":
+        return `等级达到 ${SNBT.asNumber(task.value ?? task.amount, 0)} 级`;
+      case "fluid":
+        return `获取 ${SNBT.asNumber(task.amount, 0)} mB ${prettyId(task.fluid || "")}`;
+      case "energy":
+        return `获得 ${SNBT.asNumber(task.amount, 0)} FE 能量`;
+      case "observation":
+        return "观察任务条件";
+      case "gamestage":
+        return `解锁阶段 ${task.stage || ""}`;
+      default:
+        return type ? `${type}` : "未知任务条件";
+    }
+  }
+
+  function rewardText(reward) {
+    const type = String(reward?.type || "");
+    const item = entryIconId(reward);
+    const count = SNBT.asNumber(reward?.count ?? reward?.item?.count, 0);
+    switch (type) {
+      case "item":
+        return `${itemName(item)}${count > 1 ? ` ×${count}` : ""}`;
+      case "xp": {
+        const amount = SNBT.asNumber(reward.xp ?? reward.amount ?? reward.count, 0);
+        return reward.levels ? `${amount} 级经验` : `${amount} 点经验`;
+      }
+      case "choice":
+        return `自选奖励 ×${SNBT.asNumber(reward.count, 1)}`;
+      case "random":
+        return `随机奖励 ×${SNBT.asNumber(reward.count, 1)}`;
+      case "all_table":
+        return "奖励表全部内容";
+      case "loot":
+        return "战利品袋";
+      case "stage":
+        return `解锁阶段 ${reward.stage || ""}`;
+      case "command":
+        return "执行命令奖励";
+      case "toast":
+        return "提示消息";
+      default:
+        return type || "奖励";
+    }
+  }
+
+  /* ================= MC 文本 / 杂项 ================= */
+  const MC_COLORS = "0123456789abcdef";
+  const MC_FORMATS = "klmno";
+
+  function parseMc(input) {
+    if (window.TextAnimator) return window.TextAnimator.toHtml(input);
+    // 回退：仅处理 & / § 颜色码（Text Animator 未加载时）
+    const src = String(input ?? "");
+    let out = "";
+    let buf = "";
+    let cls = [];
+
+    const flush = () => {
+      if (!buf) return;
+      const safe = escapeHtml(buf);
+      out += cls.length ? `<span class="${cls.join(" ")}">${safe}</span>` : safe;
+      buf = "";
+    };
+
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if ((ch === "&" || ch === "§") && i + 1 < src.length) {
+        const code = src[i + 1].toLowerCase();
+        if (MC_COLORS.includes(code) || MC_FORMATS.includes(code) || code === "r") {
+          flush();
+          if (code === "r") cls = [];
+          else if (MC_COLORS.includes(code)) cls = [`mc-${code}`];
+          else cls = cls.filter((c) => MC_COLORS.indexOf(c.slice(3)) === -1).concat(`mc-${code}`);
+          i += 1;
+          continue;
+        }
+      }
+      buf += ch;
+    }
+    flush();
+    return out;
+  }
+
+  function plainText(input) {
+    if (window.TextAnimator) return window.TextAnimator.strip(input);
+    return String(input ?? "").replace(/[&§][0-9a-fk-or]/gi, "");
+  }
+
+  function escapeHtml(text) {
+    return String(text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
   }
 
   function shortId(value) {
     return String(value).split("/").pop().replace(/\.(png|jpg|jpeg)$/i, "");
   }
 
-  function stripCodes(value) {
-    return String(value).replace(/&[0-9a-fklmnor]/gi, "");
+  // SNBT 里的 id 可能是字符串，也可能是数字节点
+  function idText(value) {
+    if (value == null) return "";
+    if (typeof value === "object" && value.__snbt === "number") return String(value.value);
+    return String(value);
   }
 
-  function colorFor(value) {
-    const text = iconText(value);
-    let hash = 0;
-    for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
-    const hue = hash % 360;
-    return `hsl(${hue} 48% 42%)`;
+  function toWorldX(value) {
+    return CFG.CENTER + SNBT.asNumber(value, 0) * CFG.CELL;
+  }
+
+  function toWorldY(value) {
+    return CFG.CENTER + SNBT.asNumber(value, 0) * CFG.CELL;
+  }
+
+  function roundStep(value) {
+    return Math.round(value * 4) / 4;
   }
 
   function newId() {
@@ -654,6 +2043,269 @@
 
   function setStatus(message, error) {
     el.status.textContent = message;
-    el.status.style.color = error ? "var(--warn)" : "var(--muted)";
+    el.status.classList.toggle("error", Boolean(error));
+  }
+
+  /* ================= 内置示例任务书 ================= */
+  const SAMPLE_FILES = [
+    {
+      path: "sample/data.snbt",
+      text: [
+        "{",
+        '\ttitle: "&b&lFTB 示例任务书"',
+        "\tversion: 1",
+        "}"
+      ].join("\n")
+    },
+    {
+      path: "sample/chapter_groups.snbt",
+      text: [
+        "{",
+        "\tchapter_groups: [",
+        '\t\t{ id: "0300000000000001", title: "修行" }',
+        '\t\t{ id: "0300000000000002", title: "道途" }',
+        "\t]",
+        "}"
+      ].join("\n")
+    },
+    {
+      path: "sample/chapters/getting_started.snbt",
+      text: [
+        "{",
+        '\tdefault_quest_shape: ""',
+        "\tdefault_hide_dependency_lines: false",
+        '\tfilename: "getting_started"',
+        '\tgroup: "0300000000000001"',
+        '\ticon: "minecraft:oak_log"',
+        '\tid: "0100000000000001"',
+        "\torder_index: 0",
+        "\timages: [",
+        "\t\t{",
+        "\t\t\theight: 2.0d",
+        '\t\t\timage: "minecraft:block/mossy_stone_bricks"',
+        "\t\t\torder: 1",
+        "\t\t\trotation: 0.0d",
+        "\t\t\twidth: 3.0d",
+        "\t\t\tx: 6.0d",
+        "\t\t\ty: -1.0d",
+        "\t\t}",
+        "\t\t{",
+        "\t\t\theight: 1.0d",
+        '\t\t\timage: "minecraft:block/stone"',
+        "\t\t\trotation: 0.0d",
+        "\t\t\twidth: 1.0d",
+        "\t\t\tx: 6.0d",
+        "\t\t\ty: 3.0d",
+        "\t\t}",
+        "\t]",
+        "\tquest_links: [{",
+        '\t\tid: "0A00000000000001"',
+        '\t\tlinked_quest: "0200000000000010"',
+        "\t\tx: 6.0d",
+        "\t\ty: 2.0d",
+        "\t}]",
+        "\tquests: [",
+        questSnbt({
+          id: "0100000000000010", title: "&a第一步：砍树", subtitle: "一切从木头开始",
+          desc: ["徒手打碎原木，收集一些 &6木头&r。", "", "&7提示：按住左键不放可以连续破坏方块。"],
+          icon: "minecraft:oak_log", x: 0, y: 0,
+          tasks: ["{ id: \"0100000000000011\", type: \"item\", item: { count: 16, id: \"minecraft:oak_log\" } }"],
+          rewards: ["{ id: \"0100000000000012\", type: \"item\", item: { count: 2, id: \"minecraft:bread\" } }"]
+        }),
+        questSnbt({
+          id: "0100000000000020", title: "&e工作台", subtitle: "木质工艺的第一步",
+          desc: ["用 4 块木板合成一个 &6工作台&r。"],
+          icon: "minecraft:crafting_table", x: 1.5, y: -1,
+          deps: ["0100000000000010"],
+          tasks: ["{ id: \"0100000000000021\", type: \"item\", item: { count: 1, id: \"minecraft:crafting_table\" } }"],
+          rewards: ["{ id: \"0100000000000022\", type: \"xp\", xp: 20 }"]
+        }),
+        questSnbt({
+          id: "0100000000000030", title: "&e木镐", subtitle: "挖矿必备",
+          desc: ["合成一把 &6木镐&r，准备开始挖矿。"],
+          icon: "minecraft:wooden_pickaxe", x: 1.5, y: 1,
+          deps: ["0100000000000010"],
+          tasks: ["{ id: \"0100000000000031\", type: \"item\", item: { count: 1, id: \"minecraft:wooden_pickaxe\" } }"],
+          rewards: []
+        }),
+        questSnbt({
+          id: "0100000000000040", title: "&7圆石", subtitle: "最基础的建筑材料",
+          desc: ["开采 32 个 &7圆石&r。", "", "&8石头用镐挖掘会掉落圆石。"],
+          icon: "minecraft:cobblestone", x: 3, y: -1.5,
+          deps: ["0100000000000020", "0100000000000030"],
+          tasks: ["{ id: \"0100000000000041\", type: \"item\", item: { count: 32, id: \"minecraft:cobblestone\" } }"],
+          rewards: ["{ id: \"0100000000000042\", type: \"item\", item: { count: 8, id: \"minecraft:torch\" } }"]
+        }),
+        questSnbt({
+          id: "0100000000000050", title: "&e熔炉", subtitle: "烧炼矿石",
+          desc: ["合成一个 &6熔炉&r，用来烧炼矿石。"],
+          icon: "minecraft:furnace", x: 3, y: 0,
+          deps: ["0100000000000020"],
+          tasks: ["{ id: \"0100000000000051\", type: \"item\", item: { count: 1, id: \"minecraft:furnace\" } }"],
+          rewards: ["{ id: \"0100000000000052\", type: \"item\", item: { count: 4, id: \"minecraft:coal\" } }"]
+        }),
+        questSnbt({
+          id: "0100000000000060", title: "&8煤炭", subtitle: "燃料与火把",
+          desc: ["挖到 &8煤炭&r，并做成火把照亮矿洞。"],
+          icon: "minecraft:coal", x: 3, y: 1.5,
+          deps: ["0100000000000030"],
+          tasks: ["{ id: \"0100000000000061\", type: \"item\", item: { count: 16, id: \"minecraft:coal\" } }"],
+          rewards: []
+        }),
+        questSnbt({
+          id: "0100000000000070", title: "&f铁锭", subtitle: "进入铁器时代",
+          desc: ["烧炼出 8 个 &f铁锭&r。"],
+          icon: "minecraft:iron_ingot", x: 4.5, y: -0.5, size: 1.15,
+          deps: ["0100000000000040", "0100000000000050"],
+          tasks: ["{ id: \"0100000000000071\", type: \"item\", item: { count: 8, id: \"minecraft:iron_ingot\" } }"],
+          rewards: ["{ id: \"0100000000000072\", type: \"item\", item: { count: 1, id: \"minecraft:iron_pickaxe\" } }"]
+        }),
+        questSnbt({
+          id: "0100000000000080", title: "&b钻石！", subtitle: "挖到人生第一颗钻石",
+          desc: ["挖到一颗 &b钻石&r。", "", "&7记得带上水桶和铁镐，别掉进岩浆里。"],
+          icon: "minecraft:diamond", x: 6, y: 0.5, size: 1.3, shape: "rsquare",
+          deps: ["0100000000000070"],
+          tasks: ["{ id: \"0100000000000081\", type: \"item\", item: { count: 1, id: \"minecraft:diamond\" } }"],
+          rewards: [
+            "{ id: \"0100000000000082\", type: \"item\", item: { count: 1, id: \"minecraft:diamond_pickaxe\" } }",
+            "{ id: \"0100000000000083\", type: \"xp\", xp: 100 }"
+          ]
+        }),
+        "\t]",
+        '\ttitle: "&6&l第一章 · 生存起步"',
+        "}"
+      ].join("\n")
+    },
+    {
+      path: "sample/chapters/nether.snbt",
+      text: [
+        "{",
+        '\tdefault_quest_shape: "square"',
+        "\tdefault_hide_dependency_lines: false",
+        '\tfilename: "nether"',
+        '\tgroup: "0300000000000001"',
+        '\ticon: "minecraft:netherrack"',
+        '\tid: "0200000000000001"',
+        "\torder_index: 1",
+        "\tquest_links: [ ]",
+        "\tquests: [",
+        questSnbt({
+          id: "0200000000000010", title: "&c进入下界", subtitle: "点燃传送门",
+          desc: ["用 &c打火石&r 点燃黑曜石传送门，进入下界。"],
+          icon: "minecraft:flint_and_steel", x: 0, y: 0, size: 1.2,
+          tasks: ["{ id: \"0200000000000011\", type: \"dimension\", dimension: \"minecraft:the_nether\" }"],
+          rewards: []
+        }),
+        questSnbt({
+          id: "0200000000000020", title: "&c下界岩", subtitle: "下界的基础方块",
+          desc: ["挖一些 &c下界岩&r。"],
+          icon: "minecraft:netherrack", x: 1.5, y: -1,
+          deps: ["0200000000000010"],
+          tasks: ["{ id: \"0200000000000021\", type: \"item\", item: { count: 32, id: \"minecraft:netherrack\" } }"],
+          rewards: []
+        }),
+        questSnbt({
+          id: "0200000000000030", title: "&6烈焰棒", subtitle: "来自烈焰人",
+          desc: ["击杀烈焰人，收集 &6烈焰棒&r。"],
+          icon: "minecraft:blaze_rod", x: 1.5, y: 1,
+          deps: ["0200000000000010"],
+          tasks: ["{ id: \"0200000000000031\", type: \"item\", item: { count: 6, id: \"minecraft:blaze_rod\" } }"],
+          rewards: ["{ id: \"0200000000000032\", type: \"item\", item: { count: 4, id: \"minecraft:blaze_powder\" } }"]
+        }),
+        questSnbt({
+          id: "0200000000000040", title: "&5末影珍珠", subtitle: "与猪灵交易",
+          desc: ["和猪灵以物易物，换取 &5末影珍珠&r。"],
+          icon: "minecraft:ender_pearl", x: 3, y: 0,
+          deps: ["0200000000000020", "0200000000000030"],
+          tasks: ["{ id: \"0200000000000041\", type: \"item\", item: { count: 12, id: \"minecraft:ender_pearl\" } }"],
+          rewards: []
+        }),
+        questSnbt({
+          id: "0200000000000050", title: "&d末地之门", subtitle: "前往末地",
+          desc: ["合成 &d末影之眼&r，找到要塞并进入末地。"],
+          icon: "minecraft:end_portal_frame", x: 4.5, y: 0, size: 1.35, shape: "hexagon",
+          deps: ["0200000000000040"],
+          tasks: ["{ id: \"0200000000000051\", type: \"dimension\", dimension: \"minecraft:the_end\" }"],
+          rewards: ["{ id: \"0200000000000052\", type: \"item\", item: { count: 1, id: \"minecraft:elytra\" } }"]
+        }),
+        "\t]",
+        '\ttitle: "&b&l第二章 · 下界与末地"',
+        "}"
+      ].join("\n")
+    },
+    {
+      path: "sample/chapters/redstone.snbt",
+      text: [
+        "{",
+        '\tdefault_quest_shape: "rsquare"',
+        "\tdefault_hide_dependency_lines: false",
+        '\tfilename: "redstone"',
+        '\tgroup: "0300000000000002"',
+        '\ticon: "minecraft:redstone"',
+        '\tid: "0400000000000001"',
+        "\torder_index: 0",
+        "\tquest_links: [ ]",
+        "\tquests: [",
+        questSnbt({
+          id: "0400000000000010", title: "&c红石入门", subtitle: "认识红石信号",
+          desc: ["挖到 &c红石粉&r，理解信号强度 0~15。"],
+          icon: "minecraft:redstone", x: 0, y: 0,
+          tasks: ["{ id: \"0400000000000011\", type: \"item\", item: { count: 16, id: \"minecraft:redstone\" } }"],
+          rewards: []
+        }),
+        questSnbt({
+          id: "0400000000000020", title: "&c红石火把", subtitle: "最简单的信号源",
+          desc: ["合成 &c红石火把&r，它是最简单的持续信号源。"],
+          icon: "minecraft:redstone_torch", x: 1.5, y: -1,
+          deps: ["0400000000000010"],
+          tasks: ["{ id: \"0400000000000021\", type: \"item\", item: { count: 1, id: \"minecraft:redstone_torch\" } }"],
+          rewards: []
+        }),
+        questSnbt({
+          id: "0400000000000030", title: "&e中继器", subtitle: "延长信号",
+          desc: ["用 &e红石中继器&r 延长并延后红石信号。"],
+          icon: "minecraft:repeater", x: 1.5, y: 1,
+          deps: ["0400000000000010"],
+          tasks: ["{ id: \"0400000000000031\", type: \"item\", item: { count: 2, id: \"minecraft:repeater\" } }"],
+          rewards: ["{ id: \"0400000000000032\", type: \"item\", item: { count: 8, id: \"minecraft:redstone\" } }"]
+        }),
+        questSnbt({
+          id: "0400000000000040", title: "&5活塞门", subtitle: "自动红石装置",
+          desc: ["做一个 &5活塞&r 自动门。"],
+          icon: "minecraft:piston", x: 3, y: 0, size: 1.2, shape: "diamond",
+          deps: ["0400000000000020", "0400000000000030"],
+          tasks: ["{ id: \"0400000000000041\", type: \"item\", item: { count: 1, id: \"minecraft:piston\" } }"],
+          rewards: ["{ id: \"0400000000000042\", type: \"item\", item: { count: 1, id: \"minecraft:observer\" } }"]
+        }),
+        "\t]",
+        '\ttitle: "&e&l器道 · 千锤百炼"',
+        "}"
+      ].join("\n")
+    }
+  ];
+
+  function questSnbt(data) {
+    const lines = [];
+    lines.push("\t\t{");
+    if (data.deps && data.deps.length) {
+      lines.push(`\t\t\tdependencies: [ ${data.deps.map((id) => `"${id}"`).join(" ")} ]`);
+    }
+    lines.push(`\t\t\tdescription: [ ${(data.desc || []).map((line) => `"${line}"`).join(", ")} ]`);
+    lines.push(`\t\t\ticon: "${data.icon}"`);
+    lines.push(`\t\t\tid: "${data.id}"`);
+    if (data.shape) lines.push(`\t\t\tshape: "${data.shape}"`);
+    if (data.size) lines.push(`\t\t\tsize: ${data.size}d`);
+    lines.push("\t\t\trewards: [");
+    for (const reward of data.rewards || []) lines.push(`\t\t\t\t${reward}`);
+    lines.push("\t\t\t]");
+    lines.push("\t\t\ttasks: [");
+    for (const task of data.tasks || []) lines.push(`\t\t\t\t${task}`);
+    lines.push("\t\t\t]");
+    lines.push(`\t\t\tsubtitle: "${data.subtitle || ""}"`);
+    lines.push(`\t\t\ttitle: "${data.title}"`);
+    lines.push(`\t\t\tx: ${Number(data.x).toFixed(1)}d`);
+    lines.push(`\t\t\ty: ${Number(data.y).toFixed(1)}d`);
+    lines.push("\t\t}");
+    return lines.join("\n");
   }
 })();

@@ -1,0 +1,12 @@
+# JVM 崩溃 / 回放日志（反编译、运行时偶发产生）
+*.log
+hs_err_pid*.log
+replay_pid*.log
+
+# Trae IDE 分享产物
+.trae-html-share-packages/
+
+# 系统/编辑器临时文件
+Thumbs.db
+.DS_Store
+*.tmp
