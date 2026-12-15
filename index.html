@@ -58,6 +58,7 @@
             <span class="divider"></span>
             <button id="toggleTitlesBtn" class="btn small on" title="显示 / 隐藏任务标题">标题</button>
             <button id="toggleGridBtn" class="btn small on" title="显示 / 隐藏网格">网格</button>
+            <button id="toggleRulerBtn" class="btn small" title="显示 / 隐藏标尺 (R)">标尺</button>
             <span class="divider"></span>
             <button id="addQuestBtn" class="btn small primary" title="新增任务 (N)">＋ 任务</button>
             <button id="duplicateQuestBtn" class="btn small" title="复制选中任务">复制</button>
@@ -67,11 +68,13 @@
 
         <div id="viewport" class="viewport">
           <div id="gridLayer" class="gridLayer"></div>
+          <svg id="rulerLayer" class="rulerLayer hidden" xmlns="http://www.w3.org/2000/svg"></svg>
           <div id="world" class="world">
             <div id="imagesLayer" class="imagesLayer"></div>
             <svg id="links" class="links" width="4000" height="4000"></svg>
             <svg id="shapes" class="shapes" width="4000" height="4000"></svg>
             <div id="nodesLayer" class="nodesLayer"></div>
+            <div id="ghostLayer" class="ghostLayer"></div>
             <div id="labelsLayer" class="labelsLayer"></div>
           </div>
           <div id="assetHint" class="assetHint hidden">

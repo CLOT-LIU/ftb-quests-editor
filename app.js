@@ -28,12 +28,14 @@
     data: null,
     selectedChapter: null,
     selectedQuestId: null,
+    selectedQuestIds: new Set(), // 多选集合（主选中 selectedQuestId 也在其中）
     zoom: 1,
     panX: 0,
     panY: 0,
     search: "",
     showTitles: true,
     showGrid: true,
+    showRuler: false,
     collapsedGroups: new Set(),
     rootHandle: null
   };
@@ -55,9 +57,9 @@
       "assetHint", "assetHintBtn",
       "saveAllBtn", "downloadCurrentBtn", "chapterCount", "chapterSearch", "chapterList", "stats",
       "chapterTitle", "chapterSub", "fitBtn", "zoomOutBtn", "zoomLabel", "zoomInBtn",
-      "toggleTitlesBtn", "toggleGridBtn", "addQuestBtn", "duplicateQuestBtn", "deleteQuestBtn",
-      "viewport", "gridLayer", "world", "imagesLayer", "links", "shapes", "nodesLayer",
-      "labelsLayer", "emptyHint", "status", "cursorInfo", "inspectorContent", "inspectorTarget", "tooltip"
+      "toggleTitlesBtn", "toggleGridBtn", "toggleRulerBtn", "addQuestBtn", "duplicateQuestBtn", "deleteQuestBtn",
+      "viewport", "gridLayer", "rulerLayer", "world", "imagesLayer", "links", "shapes", "nodesLayer",
+      "ghostLayer", "labelsLayer", "emptyHint", "status", "cursorInfo", "inspectorContent", "inspectorTarget", "tooltip"
     ].forEach((id) => { el[id] = document.getElementById(id); });
 
     injectSvgDefs();
@@ -100,6 +102,12 @@
   }
 
   function bindEvents() {
+    // 禁用浏览器右键菜单，避免打断画布操作（右键=取消移动预览）；输入框保留复制粘贴菜单
+    document.addEventListener("contextmenu", (event) => {
+      const tag = (event.target && event.target.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea") return;
+      event.preventDefault();
+    });
     el.openFolderBtn.addEventListener("click", openFolder);
     el.openPackBtn.addEventListener("click", openPack);
     el.assetHintBtn.addEventListener("click", openPack);
@@ -127,6 +135,7 @@
       el.toggleGridBtn.classList.toggle("on", state.showGrid);
       el.gridLayer.classList.toggle("off", !state.showGrid);
     });
+    el.toggleRulerBtn.addEventListener("click", toggleRuler);
 
     el.addQuestBtn.addEventListener("click", addQuest);
     el.duplicateQuestBtn.addEventListener("click", duplicateQuest);
@@ -341,6 +350,7 @@
       }
     }
     state.selectedQuestId = null;
+    state.selectedQuestIds.clear();
     indexProject();
     renderAll();
     fitChapter();
@@ -383,6 +393,7 @@
     if (!state.selectedChapter || !state.chapters.includes(state.selectedChapter)) {
       state.selectedChapter = state.chapters[0] || null;
       state.selectedQuestId = null;
+      state.selectedQuestIds.clear();
     }
   }
 
@@ -478,6 +489,7 @@
     const quests = chapter.quests || [];
     const item = document.createElement("div");
     item.className = "chapterItem" + (chapter === state.selectedChapter ? " active" : "");
+    item.dataset.chapter = chapter.id; // 供拖动跨章迁移识别
 
     const iconBox = document.createElement("div");
     iconBox.className = "chapterIcon";
@@ -542,6 +554,7 @@
     if (state.selectedChapter === chapter) return;
     state.selectedChapter = chapter;
     state.selectedQuestId = null;
+    state.selectedQuestIds.clear();
     renderHeader();
     renderChapterList();
     renderCanvas();
@@ -784,62 +797,275 @@
   }
 
   /* ================= 选中与拖动 ================= */
-  function selectQuest(id) {
-    if (state.selectedQuestId === id) return;
-    state.selectedQuestId = id;
+  function selectQuest(id, additive = false) {
+    if (additive) {
+      // Ctrl+左键：切换该任务的选中状态，保留其它已选
+      if (state.selectedQuestIds.has(id)) state.selectedQuestIds.delete(id);
+      else state.selectedQuestIds.add(id);
+      state.selectedQuestId = state.selectedQuestIds.has(id) ? id : (state.selectedQuestIds.size ? [...state.selectedQuestIds][0] : null);
+    } else {
+      if (state.selectedQuestIds.size === 1 && state.selectedQuestIds.has(id) && state.selectedQuestId === id) {
+        applySelectionStyles();
+        return;
+      }
+      state.selectedQuestIds.clear();
+      state.selectedQuestIds.add(id);
+      state.selectedQuestId = id;
+    }
     applySelectionStyles();
     renderInspector();
     updateButtons();
   }
 
+  function clearSelection() {
+    if (!state.selectedQuestId && state.selectedQuestIds.size === 0) return;
+    state.selectedQuestId = null;
+    state.selectedQuestIds.clear();
+    applySelectionStyles();
+    renderInspector();
+    updateButtons();
+  }
+
+  function selectAllInChapter() {
+    const chapter = state.selectedChapter;
+    if (!chapter) return;
+    state.selectedQuestIds.clear();
+    let first = null;
+    for (const q of (chapter.quests || [])) { state.selectedQuestIds.add(q.id); first = first || q; }
+    for (const q of (chapter.quest_links || [])) { state.selectedQuestIds.add(q.id); }
+    state.selectedQuestId = first ? first.id : null;
+    applySelectionStyles();
+    renderInspector();
+    updateButtons();
+  }
+
+  // 当前章节里所有被选中的任务 / 跳转链接对象
+  function selectedQuests() {
+    const chapter = state.selectedChapter;
+    if (!chapter) return [];
+    const all = [...(chapter.quests || []), ...(chapter.quest_links || [])];
+    return all.filter((q) => state.selectedQuestIds.has(q.id));
+  }
+
   function applySelectionStyles() {
-    const selected = state.selectedQuestId;
+    const primary = state.selectedQuestId;
+    const set = state.selectedQuestIds;
     for (const [id, rec] of view) {
-      const on = id === selected;
+      const on = set.has(id);
       rec.shapeEl.classList.toggle("selShape", on);
-      rec.ring.style.display = on ? "" : "none";
+      rec.shapeEl.classList.toggle("primarySel", id === primary);
+      rec.ring.style.display = id === primary ? "" : "none";
       rec.label.classList.toggle("selLabel", on);
     }
     for (const line of viewLines) {
-      const on = Boolean(selected) && (line.from.id === selected || line.to.id === selected);
+      const on = Boolean(primary) && (line.from.id === primary || line.to.id === primary);
       line.el.classList.toggle("activeLine", on);
     }
   }
 
   let lastDragMoved = false;
+  // 中键"拿起"后的移动预览状态：透明框跟随鼠标，再点一次左键/中键才落笔
+  let movePreview = null;
 
   function startQuestDrag(event, quest) {
-    if (event.button !== 0) return;
+    if (movePreview) return; // 预览期间由捕获阶段统一处理点击
+    if (event.button !== 0 && event.button !== 1) return;
     event.stopPropagation();
     hideTooltip();
-    selectQuest(quest.id);
-    lastDragMoved = false;
 
-    const startX = event.clientX;
-    const startY = event.clientY;
-    const ox = SNBT.asNumber(quest.x, 0);
-    const oy = SNBT.asNumber(quest.y, 0);
-    let moved = false;
+    // 中键：进入移动预览（不立即修改坐标）
+    if (event.button === 1) {
+      event.preventDefault(); // 阻止中键自动滚动
+      startMovePreview(event, quest);
+      return;
+    }
 
-    const move = (e) => {
-      const dx = (e.clientX - startX) / state.zoom / CFG.CELL;
-      const dy = (e.clientY - startY) / state.zoom / CFG.CELL;
-      if (!moved && Math.abs(dx) < 0.02 && Math.abs(dy) < 0.02) return;
-      moved = true;
-      quest.x = SNBT.number(roundStep(ox + dx), "d");
-      quest.y = SNBT.number(roundStep(oy + dy), "d");
-      refreshQuestGeometry(quest);
+    // 左键：只负责选择，不拖动移动（对齐 FTB）
+    const ctrl = event.ctrlKey || event.metaKey;
+    if (ctrl) {
+      selectQuest(quest.id, true);
+      return;
+    }
+    if (!state.selectedQuestIds.has(quest.id)) {
+      selectQuest(quest.id);
+    } else if (state.selectedQuestId !== quest.id) {
+      // 已选中集合里换主选中，保留多选集合
+      state.selectedQuestId = quest.id;
+      applySelectionStyles();
+      renderInspector();
+      updateButtons();
+    }
+  }
+
+  /* ---------------- 中键移动预览 ---------------- */
+  function startMovePreview(event, quest) {
+    // 中键不改变既有选择；没有任何选中时才选中当前任务
+    if (state.selectedQuestIds.size === 0) selectQuest(quest.id);
+    let dragQuests = selectedQuests();
+    if (!dragQuests.some((q) => q.id === quest.id)) dragQuests = [quest];
+    if (!dragQuests.length) return;
+
+    const starts = dragQuests.map((q) => {
+      const ox = SNBT.asNumber(q.x, 0), oy = SNBT.asNumber(q.y, 0);
+      return { q, ox, oy, nx: ox, ny: oy, ghost: null };
+    });
+    movePreview = {
+      starts,
+      startX: event.clientX,
+      startY: event.clientY,
+      hoverTimer: null,
+      migrated: false
+    };
+    buildGhosts();
+
+    const onMove = (e) => {
+      const p = movePreview;
+      if (!p) return;
+      const dx = (e.clientX - p.startX) / state.zoom / CFG.CELL;
+      const dy = (e.clientY - p.startY) / state.zoom / CFG.CELL;
+      const offGrid = e.shiftKey; // 按住 Shift 离格预览
+      for (const s of p.starts) {
+        s.nx = offGrid ? s.ox + dx : roundStep(s.ox + dx);
+        s.ny = offGrid ? s.oy + dy : roundStep(s.oy + dy);
+      }
+      positionGhosts();
+      // 跨章节：悬停侧栏章节项 350ms → 迁移过去继续预览（不关闭 GUI）
+      const chapEl = e.target && e.target.closest ? e.target.closest(".chapterItem") : null;
+      const cid = chapEl ? chapEl.dataset.chapter : null;
+      if (cid && state.selectedChapter && cid !== state.selectedChapter.id) {
+        if (!p.hoverTimer) {
+          p.hoverTimer = setTimeout(() => {
+            p.hoverTimer = null;
+            migratePreviewToChapter(cid);
+          }, 350);
+        }
+      } else if (p.hoverTimer) { clearTimeout(p.hoverTimer); p.hoverTimer = null; }
     };
 
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      lastDragMoved = moved;
-      if (moved) commit("已移动任务，记得保存");
+    // 捕获阶段拦截预览期间的所有按下：章节项=迁移，左/中键=放置，右键=取消
+    const onDown = (e) => {
+      if (!movePreview) return;
+      const chapEl = e.target && e.target.closest ? e.target.closest(".chapterItem") : null;
+      if (chapEl) {
+        e.preventDefault(); e.stopPropagation();
+        const cid = chapEl.dataset.chapter;
+        if (cid && state.selectedChapter && cid !== state.selectedChapter.id) migratePreviewToChapter(cid);
+        return;
+      }
+      if (e.button === 2) {
+        e.preventDefault(); e.stopPropagation();
+        cancelMovePreview();
+        return;
+      }
+      if (e.button === 0 || e.button === 1) {
+        e.preventDefault(); e.stopPropagation();
+        confirmMovePreview();
+      }
     };
 
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+    movePreview.onMove = onMove;
+    movePreview.onDown = onDown;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerdown", onDown, true);
+    setStatus(`移动预览 ${starts.length} 个任务：左键 / 中键放置，Shift 离格，Esc / 右键取消，点侧栏章节可跨章移动`);
+  }
+
+  function buildGhosts() {
+    if (!movePreview) return;
+    el.ghostLayer.textContent = "";
+    for (const s of movePreview.starts) {
+      const rec = view.get(s.q.id);
+      const diameter = rec ? rec.diameter : Math.max(22, CFG.CELL * questSize(s.q) * elemScale());
+      const ghost = document.createElement("div");
+      ghost.className = "questGhost";
+      ghost.style.width = `${diameter}px`;
+      ghost.style.height = `${diameter}px`;
+      el.ghostLayer.appendChild(ghost);
+      s.ghost = ghost;
+    }
+    positionGhosts();
+  }
+
+  function positionGhosts() {
+    if (!movePreview) return;
+    for (const s of movePreview.starts) {
+      if (!s.ghost) continue;
+      s.ghost.style.left = `${toWorldX(s.nx)}px`;
+      s.ghost.style.top = `${toWorldY(s.ny)}px`;
+    }
+  }
+
+  function cleanupMovePreview() {
+    if (!movePreview) return;
+    if (movePreview.hoverTimer) clearTimeout(movePreview.hoverTimer);
+    window.removeEventListener("pointermove", movePreview.onMove);
+    window.removeEventListener("pointerdown", movePreview.onDown, true);
+    el.ghostLayer.textContent = "";
+    movePreview = null;
+  }
+
+  function confirmMovePreview() {
+    const p = movePreview;
+    if (!p) return;
+    const changed = p.migrated || p.starts.some((s) => s.nx !== s.ox || s.ny !== s.oy);
+    for (const s of p.starts) {
+      s.q.x = SNBT.number(s.nx, "d");
+      s.q.y = SNBT.number(s.ny, "d");
+    }
+    cleanupMovePreview();
+    lastDragMoved = true;
+    if (changed) commit("已移动任务，记得保存");
+    else { renderInspector(); updateButtons(); }
+  }
+
+  function cancelMovePreview() {
+    if (!movePreview) return;
+    const migrated = movePreview.migrated;
+    cleanupMovePreview();
+    lastDragMoved = true;
+    // 已跨章迁移的保留迁移结果，只是放弃位置微调
+    setStatus(migrated ? "已取消移动（任务留在新章节）" : "已取消移动");
+  }
+
+  function migratePreviewToChapter(chapterId) {
+    const p = movePreview;
+    if (!p) return;
+    if (p.hoverTimer) { clearTimeout(p.hoverTimer); p.hoverTimer = null; }
+    // 先把预览坐标写回，迁移时带着当前位置走
+    for (const s of p.starts) {
+      s.q.x = SNBT.number(s.nx, "d");
+      s.q.y = SNBT.number(s.ny, "d");
+      s.ox = s.nx; s.oy = s.ny;
+    }
+    migrateDraggingToChapter(chapterId, p.starts);
+    p.migrated = true;
+    buildGhosts(); // 切章后 view 重建，按新记录重建透明框
+  }
+
+  // 把正在拖动的任务迁移到目标章节（跨章节移动，不关闭 GUI 期间有效）
+  function migrateDraggingToChapter(chapterId, starts) {
+    const target = state.chapters.find((c) => c.id === chapterId);
+    const from = state.selectedChapter;
+    if (!target || !from || from === target) return;
+    for (const s of starts) {
+      const fromList = from.quests || [];
+      const i = fromList.indexOf(s.q);
+      if (i >= 0) fromList.splice(i, 1);
+      else {
+        const links = from.quest_links || [];
+        const j = links.indexOf(s.q);
+        if (j >= 0) links.splice(j, 1);
+      }
+      if (!target.quests) target.quests = [];
+      target.quests.push(s.q);
+    }
+    markDirty();
+    selectChapter(target); // selectChapter 会清空选中，下面恢复拖动中的选中
+    state.selectedQuestIds = new Set(starts.map((s) => s.q.id));
+    state.selectedQuestId = starts[0] ? starts[0].q.id : null;
+    applySelectionStyles();
+    renderInspector();
+    updateButtons();
   }
 
   // 打开目标所在的章节，并把目标任务放到视野中间
@@ -850,10 +1076,7 @@
       return;
     }
     if (state.selectedChapter !== found.chapter) selectChapter(found.chapter);
-    state.selectedQuestId = found.quest.id;
-    applySelectionStyles();
-    renderInspector();
-    updateButtons();
+    selectQuest(found.quest.id);
     const record = view.get(found.quest.id);
     const wx = record ? record.cx : toWorldX(found.quest.x);
     const wy = record ? record.cy : toWorldY(found.quest.y);
@@ -903,13 +1126,8 @@
       el.viewport.classList.remove("panning");
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      // 点击空白处取消选中
-      if (!panned && state.selectedQuestId) {
-        state.selectedQuestId = null;
-        applySelectionStyles();
-        renderInspector();
-        updateButtons();
-      }
+      // 点击空白处取消选中（含多选集合）
+      if (!panned) clearSelection();
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -946,6 +1164,66 @@
     const sx = wrap(state.panX, cell);
     const sy = wrap(state.panY, cell);
     el.gridLayer.style.backgroundPosition = `${bx}px ${by}px, ${bx}px ${by}px, ${sx}px ${sy}px, ${sx}px ${sy}px`;
+    if (state.showRuler) updateRuler();
+  }
+
+  // 标尺：在视口顶/左边缘绘制格子坐标刻度，随平移缩放更新
+  function updateRuler() {
+    const svg = el.rulerLayer;
+    if (!svg) return;
+    const vw = el.viewport.clientWidth, vh = el.viewport.clientHeight;
+    svg.setAttribute("width", vw);
+    svg.setAttribute("height", vh);
+    svg.setAttribute("viewBox", `0 0 ${vw} ${vh}`);
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    const R = 18;
+    const cell = CFG.CELL * state.zoom;
+    if (cell <= 0) return;
+    // 背景带
+    const bgT = document.createElementNS(NS, "rect");
+    bgT.setAttribute("x", 0); bgT.setAttribute("y", 0); bgT.setAttribute("width", vw); bgT.setAttribute("height", R);
+    bgT.setAttribute("fill", "rgba(20,23,28,0.85)"); svg.appendChild(bgT);
+    const bgL = document.createElementNS(NS, "rect");
+    bgL.setAttribute("x", 0); bgL.setAttribute("y", 0); bgL.setAttribute("width", R); bgL.setAttribute("height", vh);
+    bgL.setAttribute("fill", "rgba(20,23,28,0.85)"); svg.appendChild(bgL);
+    // 可见格范围（格坐标）
+    const gx0 = (-state.panX - CFG.CENTER) / cell;
+    const gx1 = (vw - state.panX - CFG.CENTER) / cell;
+    const gy0 = (-state.panY - CFG.CENTER) / cell;
+    const gy1 = (vh - state.panY - CFG.CENTER) / cell;
+    let step = 1;
+    while (Math.max(gx1 - gx0, gy1 - gy0) / step > 120) step *= 5;
+    const drawLabel = (gx) => gx % (step >= 5 ? step : 4) === 0;
+    for (let gx = Math.floor(gx0 / step) * step; gx <= gx1; gx += step) {
+      const sx = state.panX + CFG.CENTER + gx * cell;
+      const major = drawLabel(gx);
+      const line = document.createElementNS(NS, "line");
+      line.setAttribute("x1", sx); line.setAttribute("y1", 0);
+      line.setAttribute("x2", sx); line.setAttribute("y2", major ? R : R * 0.55);
+      line.setAttribute("stroke", major ? "#7fd0ff" : "#3a4654"); line.setAttribute("stroke-width", "1");
+      svg.appendChild(line);
+      if (major) {
+        const t = document.createElementNS(NS, "text");
+        t.setAttribute("x", sx + 2); t.setAttribute("y", 11);
+        t.setAttribute("fill", "#9fb4c7"); t.setAttribute("font-size", "9");
+        t.textContent = String(Math.round(gx)); svg.appendChild(t);
+      }
+    }
+    for (let gy = Math.floor(gy0 / step) * step; gy <= gy1; gy += step) {
+      const sy = state.panY + CFG.CENTER + gy * cell;
+      const major = drawLabel(gy);
+      const line = document.createElementNS(NS, "line");
+      line.setAttribute("x1", 0); line.setAttribute("y1", sy);
+      line.setAttribute("x2", major ? R : R * 0.55); line.setAttribute("y2", sy);
+      line.setAttribute("stroke", major ? "#7fd0ff" : "#3a4654"); line.setAttribute("stroke-width", "1");
+      svg.appendChild(line);
+      if (major) {
+        const t = document.createElementNS(NS, "text");
+        t.setAttribute("x", 2); t.setAttribute("y", sy - 2);
+        t.setAttribute("fill", "#9fb4c7"); t.setAttribute("font-size", "9");
+        t.textContent = String(Math.round(gy)); svg.appendChild(t);
+      }
+    }
   }
 
   // 顶栏纹理状态 + 未索引时的提示条
@@ -1014,24 +1292,69 @@
     const rect = el.viewport.getBoundingClientRect();
     const wx = (event.clientX - rect.left - state.panX) / state.zoom;
     const wy = (event.clientY - rect.top - state.panY) / state.zoom;
-    addQuestAt((wx - CFG.CENTER) / CFG.CELL, (wy - CFG.CENTER) / CFG.CELL);
+    addQuestAt((wx - CFG.CENTER) / CFG.CELL, (wy - CFG.CENTER) / CFG.CELL, event.shiftKey);
+  }
+
+  // 把所有选中任务移动 dx/dy 格（离格时传小数，否则取整到 1 格）
+  function nudgeSelected(dx, dy, byOne) {
+    const list = selectedQuests();
+    if (!list.length) return;
+    for (const q of list) {
+      let nx = SNBT.asNumber(q.x, 0) + dx;
+      let ny = SNBT.asNumber(q.y, 0) + dy;
+      if (byOne) { nx = Math.round(nx); ny = Math.round(ny); }
+      q.x = SNBT.number(nx, "d");
+      q.y = SNBT.number(ny, "d");
+      refreshQuestGeometry(q);
+    }
+    commit("已移动任务，记得保存");
+  }
+
+  function toggleRuler() {
+    state.showRuler = !state.showRuler;
+    el.rulerLayer.classList.toggle("hidden", !state.showRuler);
+    if (state.showRuler) updateRuler();
+    updateButtons();
   }
 
   function onKeyDown(event) {
     const tag = (document.activeElement?.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select") return;
+    // 移动预览期间：Esc 取消，其余编辑快捷键屏蔽（Shift/Ctrl 修饰键放行）
+    if (movePreview) {
+      if (event.key === "Escape") { event.preventDefault(); cancelMovePreview(); }
+      else if (event.key !== "Shift" && event.key !== "Control" && event.key !== "Alt") event.preventDefault();
+      return;
+    }
+    const ctrl = event.ctrlKey || event.metaKey;
+    const k = event.key.toLowerCase();
+
+    if (ctrl && k === "a") {
+      event.preventDefault(); selectAllInChapter(); return;
+    }
+    if (ctrl && k === "d") {
+      event.preventDefault(); clearSelection(); return;
+    }
+    if (ctrl && (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      event.preventDefault();
+      const offGrid = event.shiftKey; // Ctrl+Shift+方向键 = 离格微移 1 像素格；Ctrl+方向键 = 整格
+      const step = offGrid ? 0.25 : 1;
+      if (event.key === "ArrowLeft") nudgeSelected(-step, 0, !offGrid);
+      else if (event.key === "ArrowRight") nudgeSelected(step, 0, !offGrid);
+      else if (event.key === "ArrowUp") nudgeSelected(0, -step, !offGrid);
+      else nudgeSelected(0, step, !offGrid);
+      return;
+    }
+    if (k === "r") { event.preventDefault(); toggleRuler(); return; }
 
     if (event.key === "Delete" || event.key === "Backspace") {
-      if (selectedQuest()) { event.preventDefault(); deleteQuest(); }
-    } else if (event.key.toLowerCase() === "n") {
-      event.preventDefault(); addQuest();
-    } else if (event.key.toLowerCase() === "f") {
+      if (state.selectedQuestIds.size) { event.preventDefault(); deleteQuest(); }
+    } else if (k === "n") {
+      event.preventDefault(); addQuest(event.shiftKey);
+    } else if (k === "f") {
       event.preventDefault(); fitChapter();
     } else if (event.key === "Escape") {
-      state.selectedQuestId = null;
-      applySelectionStyles();
-      renderInspector();
-      updateButtons();
+      clearSelection();
     }
   }
 
@@ -1190,6 +1513,14 @@
     }
 
     el.inspectorContent.appendChild(buildChapterPanel(chapter));
+    if (state.selectedQuestIds.size > 1) {
+      const { panel, body } = makePanel("多选");
+      const p = document.createElement("p");
+      p.className = "empty";
+      p.textContent = `已选中 ${state.selectedQuestIds.size} 个任务：可拖动整体移动、Delete 批量删除、Ctrl+方向键微调位置。`;
+      body.appendChild(p);
+      el.inspectorContent.appendChild(panel);
+    }
     if (quest) el.inspectorContent.appendChild(buildQuestPanel(quest, chapter));
     if (link) el.inspectorContent.appendChild(buildLinkPanel(link));
   }
@@ -1489,6 +1820,10 @@
     for (const item of state.selectedChapter?.quests || []) {
       if (item.dependencies) item.dependencies = item.dependencies.map((id) => (id === oldId ? nextId : id));
     }
+    if (state.selectedQuestIds.has(oldId)) {
+      state.selectedQuestIds.delete(oldId);
+      state.selectedQuestIds.add(nextId);
+    }
     state.selectedQuestId = nextId;
     commit("任务 ID 已修改，依赖已同步");
     renderInspector();
@@ -1509,17 +1844,17 @@
   }
 
   /* ================= 任务增删 ================= */
-  function addQuest() {
+  function addQuest(offGrid = false) {
     const chapter = state.selectedChapter;
     if (!chapter) return;
     // 找画布中心相对的空位
     const rect = el.viewport.getBoundingClientRect();
     const wx = (rect.width / 2 - state.panX) / state.zoom;
     const wy = (rect.height / 2 - state.panY) / state.zoom;
-    addQuestAt((wx - CFG.CENTER) / CFG.CELL, (wy - CFG.CENTER) / CFG.CELL);
+    addQuestAt((wx - CFG.CENTER) / CFG.CELL, (wy - CFG.CENTER) / CFG.CELL, offGrid);
   }
 
-  function addQuestAt(x, y) {
+  function addQuestAt(x, y, offGrid = false) {
     const chapter = state.selectedChapter;
     if (!chapter) return;
     chapter.quests ||= [];
@@ -1527,12 +1862,14 @@
       id: newId(),
       title: "新任务",
       subtitle: "",
-      x: SNBT.number(roundStep(x), "d"),
-      y: SNBT.number(roundStep(y), "d"),
+      x: SNBT.number(offGrid ? x : roundStep(x), "d"),
+      y: SNBT.number(offGrid ? y : roundStep(y), "d"),
       tasks: [{ id: newId(), type: "checkmark" }],
       rewards: []
     };
     chapter.quests.push(quest);
+    state.selectedQuestIds.clear();
+    state.selectedQuestIds.add(quest.id);
     state.selectedQuestId = quest.id;
     commit("已新增任务，记得保存");
     renderInspector();
@@ -1550,6 +1887,8 @@
     for (const task of copy.tasks || []) task.id = newId();
     for (const reward of copy.rewards || []) reward.id = newId();
     chapter.quests.push(copy);
+    state.selectedQuestIds.clear();
+    state.selectedQuestIds.add(copy.id);
     state.selectedQuestId = copy.id;
     commit("已复制任务，记得保存");
     renderInspector();
@@ -1557,14 +1896,19 @@
 
   function deleteQuest() {
     const chapter = state.selectedChapter;
-    const quest = selectedQuest();
-    if (!chapter || !quest) return;
-    if (!confirm(`删除任务「${plainText(quest.title) || quest.id}」？依赖它的任务不会被删除。`)) return;
-    chapter.quests = (chapter.quests || []).filter((q) => q !== quest);
-    for (const q of chapter.quests) {
-      if (q.dependencies) q.dependencies = q.dependencies.filter((id) => id !== quest.id);
+    if (!chapter) return;
+    const list = selectedQuests();
+    if (!list.length) return;
+    const ids = new Set(list.map((q) => q.id));
+    const names = list.slice(0, 3).map((q) => plainText(q.title) || q.id).join("、");
+    const more = list.length > 3 ? ` 等 ${list.length} 个` : "";
+    if (!confirm(`删除任务「${names}${more}」？依赖它的任务不会被删除。`)) return;
+    chapter.quests = (chapter.quests || []).filter((q) => !ids.has(q.id));
+    chapter.quest_links = (chapter.quest_links || []).filter((q) => !ids.has(q.id));
+    for (const q of [...(chapter.quests || []), ...(chapter.quest_links || [])]) {
+      if (q.dependencies) q.dependencies = q.dependencies.filter((id) => !ids.has(id));
     }
-    state.selectedQuestId = null;
+    clearSelection();
     commit("已删除任务，记得保存");
     renderInspector();
   }
@@ -1616,12 +1960,14 @@
   function updateButtons() {
     const hasChapter = Boolean(state.selectedChapter);
     const hasQuest = Boolean(selectedQuest());
+    const anySelected = state.selectedQuestIds.size > 0;
     el.saveCurrentBtn.disabled = !hasChapter;
     el.downloadCurrentBtn.disabled = !hasChapter;
     el.saveAllBtn.disabled = ![...state.files.values()].some((file) => file.dirty);
     el.addQuestBtn.disabled = !hasChapter;
     el.duplicateQuestBtn.disabled = !hasQuest;
-    el.deleteQuestBtn.disabled = !hasQuest;
+    el.deleteQuestBtn.disabled = !anySelected;
+    if (el.toggleRulerBtn) el.toggleRulerBtn.classList.toggle("on", state.showRuler);
   }
 
   function selectedQuest() {

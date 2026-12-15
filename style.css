@@ -552,6 +552,17 @@ textarea {
   background-image: none;
 }
 
+.rulerLayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+  display: block;
+}
+.rulerLayer.hidden {
+  display: none;
+}
+
 .world {
   position: absolute;
   left: 0;
@@ -589,6 +600,23 @@ textarea {
   pointer-events: auto;
 }
 
+/* 中键"拿起"任务后的移动预览透明框 */
+.ghostLayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.questGhost {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  box-sizing: border-box;
+  border: 2px dashed #ffd76a;
+  border-radius: 50%;
+  background: rgba(255, 215, 106, 0.12);
+  box-shadow: 0 0 12px rgba(255, 215, 106, 0.25);
+}
+
 /* 依赖线 */
 .linkLine {
   stroke: #4b535f;
@@ -616,8 +644,12 @@ textarea {
 }
 
 .questShape.selShape {
+  stroke: #c9a24a;
+  filter: drop-shadow(0 0 4px rgba(255, 201, 74, 0.4));
+}
+.questShape.selShape.primarySel {
   stroke: var(--gold);
-  filter: drop-shadow(0 0 5px rgba(255, 201, 74, 0.6));
+  filter: drop-shadow(0 0 6px rgba(255, 201, 74, 0.8));
 }
 
 .questShape.hoverShape {

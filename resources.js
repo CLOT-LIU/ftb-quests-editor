@@ -196,6 +196,9 @@
         elements: Array.isArray(json.elements) ? json.elements : inherited.elements,
         display,
         textureSize: Array.isArray(json.texture_size) ? json.texture_size : inherited.textureSize,
+        // 自定义几何加载器（如 sophisticatedbackpacks:backpack）与其附加参数，供调用方特判
+        loader: typeof json.loader === "string" ? json.loader : "",
+        clipsTexture: typeof json.clipsTexture === "string" ? json.clipsTexture : "",
       };
 
       // 仅含 overrides 的物品模型（如 refinedstorage:white_creative_controller 按能量状态切换模型）
@@ -356,6 +359,65 @@
     return added;
   }
 
+  // 读取 options.txt 中启用的资源包顺序；数组末尾 = 游戏内优先级最高（最后应用 = 覆盖前者）。
+  // 读不到返回 null（此时回退为加载目录下全部包）。
+  async function readEnabledPackOrder(rootHandle) {
+    try {
+      const handle = await rootHandle.getFileHandle("options.txt");
+      const file = await handle.getFile();
+      const text = await file.text();
+      const m = text.match(/^resourcePacks:(\[.*\])\s*$/m);
+      if (!m) return null;
+      const arr = JSON.parse(m[1]);
+      return Array.isArray(arr) ? arr.map(String) : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  // 收集一个"资源包目录"下的所有包：.zip 文件，或含 assets/ 的文件夹
+  async function collectPacks(packsHandle, out) {
+    for await (const [name, child] of packsHandle.entries()) {
+      if (child.kind === "file" && name.toLowerCase().endsWith(".zip")) {
+        out.push({ name, handle: child, type: "zip" });
+      } else if (child.kind === "directory") {
+        const assets = await dirOrNull(child, "assets");
+        if (assets) out.push({ name, handle: child, type: "dir", assets });
+      }
+    }
+  }
+
+  // 按启用顺序过滤并排序：索引小 = 先写入 = 优先级低。order 为 null 时不过滤（全部保留原序）。
+  function sortPacksByOrder(list, order) {
+    if (!order) return list;
+    const idx = new Map();
+    for (let i = 0; i < order.length; i++) idx.set(order[i], i);
+    const enabled = list.filter((p) => idx.has(p.name));
+    enabled.sort((a, b) => idx.get(a.name) - idx.get(b.name));
+    return enabled;
+  }
+
+  // 串行写入一组包，保证高优先级（排序靠后）覆盖低优先级
+  async function applyPacks(list, onProgress) {
+    let done = 0;
+    for (const p of list) {
+      try {
+        if (p.type === "zip") {
+          const file = await p.handle.getFile();
+          const added = await indexZip(file);
+          if (added) stats.packs = (stats.packs || 0) + 1;
+        } else {
+          await scanAssetDir(p.assets);
+          stats.packs = (stats.packs || 0) + 1;
+        }
+      } catch (error) {
+        stats.skipped++;
+      }
+      done++;
+      if (onProgress && list.length) onProgress({ done, total: list.length });
+    }
+  }
+
   async function mapLimit(items, limit, worker, onProgress) {
     let cursor = 0;
     let done = 0;
@@ -419,32 +481,25 @@
       }, onProgress);
     }
 
-    // 2. resourcepacks 里的 zip（覆盖 mods）
-    const packsDir = await dirOrNull(rootHandle, "resourcepacks");
-    if (packsDir) {
-      const zips = [];
-      for await (const [name, child] of packsDir.entries()) {
-        if (child.kind === "file" && name.toLowerCase().endsWith(".zip")) zips.push(child);
-      }
-      await mapLimit(zips, 4, async (handle) => {
-        try {
-          const file = await handle.getFile();
-          const added = await indexZip(file);
-          if (added) stats.zips++;
-        } catch (error) { stats.skipped++; }
-      }, onProgress);
-    }
-
-    // 3. paxi / openloader 的文件夹形式资源包（整合包常用）
+    // 2 & 3. 资源包：根 resourcepacks + paxi/openloader。
+    //    收集 zip 与文件夹包，按 options.txt 的启用顺序串行写入（靠后 = 优先级高 = 覆盖前者），
+    //    这样编辑器显示的纹理与游戏内实际启用的材质包一致。无 options.txt 时回退为全部加载。
+    const packCandidates = [];
+    const rootPacks = await dirOrNull(rootHandle, "resourcepacks");
+    if (rootPacks) await collectPacks(rootPacks, packCandidates);
     const config = await dirOrNull(rootHandle, "config");
     if (config) {
       const paxi = await dirOrNull(config, "paxi");
       const paxiPacks = paxi ? await dirOrNull(paxi, "resourcepacks") : null;
-      if (paxiPacks) await scanPackDirs(paxiPacks);
-
+      if (paxiPacks) await collectPacks(paxiPacks, packCandidates);
       const openloader = await dirOrNull(config, "openloader");
       const openPacks = openloader ? await dirOrNull(openloader, "resources") : null;
-      if (openPacks) await scanPackDirs(openPacks);
+      if (openPacks) await collectPacks(openPacks, packCandidates);
+    }
+    if (packCandidates.length) {
+      const order = await readEnabledPackOrder(rootHandle);
+      const ordered = sortPacksByOrder(packCandidates, order);
+      if (ordered.length) await applyPacks(ordered, onProgress);
     }
 
     // 4. kubejs/assets（优先级最高，最后写入）
@@ -464,18 +519,6 @@
 
     stats.textures = index.size;
     return { questsHandle, stats: { ...stats } };
-  }
-
-  // 扫描一组资源包目录（每个包下有 assets/<ns>/textures/...）
-  async function scanPackDirs(packsHandle) {
-    for await (const [, child] of packsHandle.entries()) {
-      if (child.kind !== "directory") continue;
-      const assets = await dirOrNull(child, "assets");
-      if (assets) {
-        await scanAssetDir(assets);
-        stats.packs = (stats.packs || 0) + 1;
-      }
-    }
   }
 
   async function probeAssetsDir(handle) {
@@ -536,9 +579,159 @@
     return task;
   }
 
+  // ========================== 纯 JS APNG 编码器（无外部依赖，zlib 存储块） ==========================
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+  function crc32(bytes) {
+    let c = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+  function adler32(bytes) {
+    let a = 1, b = 0;
+    for (let i = 0; i < bytes.length; i++) { a = (a + bytes[i]) % 65521; b = (b + a) % 65521; }
+    return ((b << 16) | a) >>> 0;
+  }
+  function u32be(a, o, v) { a[o] = (v >>> 24) & 255; a[o + 1] = (v >>> 16) & 255; a[o + 2] = (v >>> 8) & 255; a[o + 3] = v & 255; }
+  function u16be(a, o, v) { a[o] = (v >>> 8) & 255; a[o + 1] = v & 255; }
+  function u16le(a, o, v) { a[o] = v & 255; a[o + 1] = (v >>> 8) & 255; }
+  function pngChunk(type, data) {
+    const tb = new Uint8Array(type.length);
+    for (let i = 0; i < type.length; i++) tb[i] = type.charCodeAt(i);
+    const crcIn = new Uint8Array(tb.length + data.length);
+    crcIn.set(tb, 0); crcIn.set(data, tb.length);
+    const out = new Uint8Array(4 + tb.length + data.length + 4);
+    u32be(out, 0, data.length);
+    out.set(tb, 4);
+    out.set(data, 4 + tb.length);
+    u32be(out, 4 + tb.length + data.length, crc32(crcIn));
+    return out;
+  }
+  function zlibStore(raw) {
+    const parts = [];
+    let off = 0;
+    while (off < raw.length) {
+      const len = Math.min(65535, raw.length - off);
+      const fin = off + len >= raw.length ? 1 : 0;
+      const block = new Uint8Array(5 + len);
+      block[0] = fin;
+      u16le(block, 1, len);
+      u16le(block, 3, len ^ 0xffff);
+      block.set(raw.subarray(off, off + len), 5);
+      parts.push(block);
+      off += len;
+    }
+    if (parts.length === 0) parts.push(new Uint8Array([1, 0, 0, 255, 255]));
+    let total = 0; for (const p of parts) total += p.length;
+    const out = new Uint8Array(2 + total + 4);
+    out[0] = 0x78; out[1] = 0x01;
+    let pos = 2; for (const p of parts) { out.set(p, pos); pos += p.length; }
+    u32be(out, pos, adler32(raw));
+    return out;
+  }
+  function filteredScanlines(frame, w, h) {
+    const stride = w * 4;
+    const out = new Uint8Array((stride + 1) * h);
+    let p = 0;
+    for (let y = 0; y < h; y++) {
+      out[p++] = 0;
+      out.set(frame.subarray(y * stride, y * stride + stride), p);
+      p += stride;
+    }
+    return out;
+  }
+  // frames: Uint8Array[]（每帧 w*h*4 RGBA 整帧）；delays: ms[]；loops=0 无限循环
+  function encodeAPNG(frames, w, h, delays, loops) {
+    const n = frames.length;
+    const chunks = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])];
+    const ihdr = new Uint8Array(13);
+    u32be(ihdr, 0, w); u32be(ihdr, 4, h);
+    ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    chunks.push(pngChunk("IHDR", ihdr));
+    if (n > 1) {
+      const actl = new Uint8Array(8);
+      u32be(actl, 0, n); u32be(actl, 4, loops || 0);
+      chunks.push(pngChunk("acTL", actl));
+    }
+    let seq = 0;
+    for (let i = 0; i < n; i++) {
+      const fctl = new Uint8Array(26);
+      u32be(fctl, 0, seq++);
+      u32be(fctl, 4, w); u32be(fctl, 8, h);
+      u32be(fctl, 12, 0); u32be(fctl, 16, 0);
+      const ms = delays[i] || 100;
+      u16be(fctl, 20, ms); u16be(fctl, 22, 1000);
+      fctl[24] = 0; fctl[25] = 0;
+      chunks.push(pngChunk("fcTL", fctl));
+      const z = zlibStore(filteredScanlines(frames[i], w, h));
+      if (i === 0) chunks.push(pngChunk("IDAT", z));
+      else {
+        const fdat = new Uint8Array(4 + z.length);
+        u32be(fdat, 0, seq++);
+        fdat.set(z, 4);
+        chunks.push(pngChunk("fdAT", fdat));
+      }
+    }
+    chunks.push(pngChunk("IEND", new Uint8Array(0)));
+    let total = 0; for (const c of chunks) total += c.length;
+    const out = new Uint8Array(total);
+    let pos = 0; for (const c of chunks) { out.set(c, pos); pos += c.length; }
+    return out;
+  }
+  function bytesToBase64(bytes) {
+    let bin = "";
+    const CHUNK = 0x8000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+  }
+
+  // 解析 mcmeta animation 为 [{index, delay(ms)}]
+  function resolveAnimationFrames(anim, frameRows) {
+    const ft = (typeof anim.frametime === "number" && anim.frametime > 0) ? anim.frametime : 1;
+    const toMs = (ticks) => Math.max(1, Math.round(ticks * 50)); // 1 tick = 50ms
+    const out = [];
+    if (Array.isArray(anim.frames) && anim.frames.length) {
+      for (const f of anim.frames) {
+        let index, time;
+        if (typeof f === "number") { index = f; time = ft; }
+        else if (f && typeof f.index === "number") { index = f.index; time = (typeof f.time === "number" && f.time > 0) ? f.time : ft; }
+        else continue;
+        if (index >= 0 && index < frameRows) out.push({ index, delay: toMs(time) });
+      }
+    } else {
+      for (let i = 0; i < frameRows; i++) out.push({ index: i, delay: toMs(ft) });
+    }
+    return out;
+  }
+
+  // 裁出首帧的静态 dataURL（动画退化/单帧时用）
+  function cropFirstFrame(img, fw, fh) {
+    try {
+      const c = document.createElement("canvas");
+      c.width = fw; c.height = fh;
+      const cx = c.getContext && c.getContext("2d");
+      if (!cx) return null;
+      cx.imageSmoothingEnabled = false;
+      cx.drawImage(img, 0, 0, fw, fh, 0, 0, fw, fh);
+      return c.toDataURL("image/png");
+    } catch (e) { return null; }
+  }
+
   // 取"可直接显示"的纹理 URL：
-  // 普通纹理 = 原始 blobURL；动画纹理（带 mcmeta animation 的竖排精灵图）= 裁出首帧的 dataURL。
-  // Minecraft 运行时只取当前帧，模型 UV 也是按首帧正方形写的，所以裁首帧后 UV 仍然正确。
+  // - 普通纹理 = 原始 blobURL；
+  // - 多帧动画纹理（带 mcmeta animation 的竖排精灵图）= 生成循环播放的 APNG dataURL，
+  //   浏览器在 <img> / background-image 中原生播放；单帧或超大动画则退化为裁首帧的静态 dataURL。
+  // 模型 UV 按首帧写，所以首帧 / APNG 的 UV 都仍然正确。
+  const APNG_MAX_PIXELS = 4 * 1000 * 1000; // 总像素超此值退化为静态首帧，避免生成巨大 APNG
   function displayUrl(k) {
     if (!k) return Promise.resolve(null);
     if (displayCache.has(k)) return displayCache.get(k);
@@ -547,7 +740,7 @@
       if (!url) return null;
       const meta = await textureMeta(k);
       if (!meta || !meta.animation) return url;
-      if (typeof document === "undefined" || typeof Image === "undefined") return url;
+      if (typeof document === "undefined" || typeof Image === "undefined" || typeof btoa === "undefined") return url;
       try {
         const img = await new Promise((resolve, reject) => {
           const im = new Image();
@@ -558,17 +751,28 @@
         const w = img.naturalWidth || img.width || 0;
         const h = img.naturalHeight || img.height || 0;
         const anim = meta.animation || {};
-        const fw = anim.width || w;   // 未声明时每帧为正方形（边长=图宽）
+        const fw = anim.width || w;
         const fh = anim.height || w;
-        if (!w || h <= fh) return url; // 单帧或非竖排，直接用原图
-        const canvas = document.createElement("canvas");
-        canvas.width = fw;
-        canvas.height = fh;
-        const cx = canvas.getContext && canvas.getContext("2d");
-        if (!cx) return url;
-        cx.imageSmoothingEnabled = false;
-        cx.drawImage(img, 0, 0, fw, fh, 0, 0, fw, fh);
-        return canvas.toDataURL("image/png");
+        if (!w || !fw || !fh || h < fh) return url; // 非竖排，直接用原图
+        const frameRows = Math.floor(h / fh);
+        const list = resolveAnimationFrames(anim, frameRows);
+        if (list.length <= 1) return cropFirstFrame(img, fw, fh) || url;
+        if (fw * fh * list.length > APNG_MAX_PIXELS) return cropFirstFrame(img, fw, fh) || url;
+        const fcanvas = document.createElement("canvas");
+        fcanvas.width = fw; fcanvas.height = fh;
+        const fctx = fcanvas.getContext && fcanvas.getContext("2d");
+        if (!fctx) return cropFirstFrame(img, fw, fh) || url;
+        fctx.imageSmoothingEnabled = false;
+        const frames = [];
+        const delays = [];
+        for (const fr of list) {
+          fctx.clearRect(0, 0, fw, fh);
+          fctx.drawImage(img, 0, fr.index * fh, fw, fh, 0, 0, fw, fh);
+          frames.push(new Uint8Array(fctx.getImageData(0, 0, fw, fh).data));
+          delays.push(fr.delay);
+        }
+        const png = encodeAPNG(frames, fw, fh, delays, 0);
+        return "data:image/png;base64," + bytesToBase64(png);
       } catch (error) {
         return url;
       }

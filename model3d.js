@@ -140,7 +140,57 @@
       textureSize: Array.isArray(data.textureSize) ? data.textureSize : [16, 16],
       rotation: Array.isArray(gui.rotation) ? gui.rotation : BLOCK_GUI.rotation,
       guiScale: Array.isArray(gui.scale) ? gui.scale : BLOCK_GUI.scale,
+      tints: data.tints || null,
     };
+  }
+
+  // sophisticatedbackpacks 的自定义 loader：几何由代码组合 backpack_base + 前/左/右口袋模型，
+  // 布料与包边用 tintindex 染色（默认色见 BackpackWrapper.DEFAULT_CLOTH_COLOR / DEFAULT_BORDER_COLOR），
+  // 金属夹纹理由 tier 模型的 clipsTexture 覆盖（如 netherite_clips）。
+  const BACKPACK_PARTS = ["block/backpack_base", "block/backpack_front_pouch", "block/backpack_left_pouch", "block/backpack_right_pouch"];
+  const BACKPACK_TINTS = { 0: [204, 97, 58], 1: [98, 46, 26] }; // 0xCC613A / 0x622E1A
+
+  async function buildBackpackModel(ns, data, res) {
+    const elements = [];
+    let textures = {};
+    let textureSize = [16, 16];
+    for (const part of BACKPACK_PARTS) {
+      const d = await res.modelData(ns, part);
+      if (!d || !d.found || !Array.isArray(d.elements)) continue;
+      elements.push(...d.elements);
+      textures = { ...textures, ...(d.textures || {}) };
+      if (Array.isArray(d.textureSize)) textureSize = d.textureSize;
+    }
+    if (!elements.length) return null;
+    if (data.clipsTexture) textures.clips = data.clipsTexture;
+    return interpretModel({
+      found: true,
+      builtin: "",
+      elements,
+      textures,
+      textureSize,
+      // 与 BackpackBakedModel.createItemTransforms 的 GUI 视角一致
+      display: { gui: { rotation: [30, 225, 0], scale: [0.9, 0.9, 0.9] } },
+      tints: BACKPACK_TINTS,
+    });
+  }
+
+  // MC 的物品染色是 RGB 乘法；用 multiply 上色后再用原图 alpha 裁回，避免透明区域被填实
+  function tintedImage(img, rgb, cache) {
+    const key = `${img.src || img.width + "x" + img.height}|${rgb.join(",")}`;
+    if (cache.has(key)) return cache.get(key);
+    const cv = document.createElement("canvas");
+    cv.width = img.width;
+    cv.height = img.height;
+    const c = cv.getContext("2d");
+    c.drawImage(img, 0, 0);
+    c.globalCompositeOperation = "multiply";
+    c.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+    c.fillRect(0, 0, cv.width, cv.height);
+    c.globalCompositeOperation = "destination-in";
+    c.drawImage(img, 0, 0);
+    cache.set(key, cv);
+    return cv;
   }
 
   // 生成面的四个顶点（模型坐标）与归一化的 UV 范围
@@ -302,7 +352,8 @@
         const ref = resolveTextureRef(face.texture || "#particle", model.textures);
         if (!ref) continue;
         const q = buildQuad(element, dir, face, model.textureSize);
-        quads.push({ corner: q.corner, du: q.du, dv: q.dv, uv: q.uv, dir, ref, rotation: q.rotation });
+        const tintIndex = typeof face.tintindex === "number" ? face.tintindex : -1;
+        quads.push({ corner: q.corner, du: q.du, dv: q.dv, uv: q.uv, dir, ref, rotation: q.rotation, tintIndex });
       }
     }
     return quads;
@@ -329,14 +380,18 @@
     ctx.imageSmoothingEnabled = false;
 
     const prepared = [];
+    const tintCache = new Map();
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
 
     for (const q of quads) {
-      const img = loaded.get(res.resolveKey(res.key(q.ref.ns, q.ref.path)));
+      let img = loaded.get(res.resolveKey(res.key(q.ref.ns, q.ref.path)));
       if (!img) continue;
+      if (model.tints && q.tintIndex >= 0 && model.tints[q.tintIndex]) {
+        img = tintedImage(img, model.tints[q.tintIndex], tintCache);
+      }
 
       const ctxModel = { ...model, __rotation: q.rotation };
       const p0 = projectPoint(q.corner, ctxModel);
@@ -453,6 +508,10 @@
         }
       }
       model = interpretModel(data);
+      // 自定义 loader 的背包模型：json 里没有 elements，几何在 backpack_base 等部件模型里
+      if (!model && data.found && data.loader === "sophisticatedbackpacks:backpack") {
+        model = await buildBackpackModel(ns, data, res);
+      }
       if (model) break;
     }
 
