@@ -48,6 +48,21 @@
 - 任务条件与奖励提供可读预览（物品图标 + 中文名 + 类型），底层仍用 SNBT 文本编辑，能保留未知字段。
 - 支持 `1.0d`、`123L`、`0b` 等数字后缀和 `[I; ...]` typed array。
 
+## 命令行（供 AI / 脚本制作任务）
+
+`tools/quest-cli.js`（Node 22+，零依赖）可以直接读写整合包里的任务书，并用无头 Edge / Chrome 把编辑器画布截成 PNG，方便 AI 写完后自己检查排版。
+
+```
+node tools/quest-cli.js help
+node tools/quest-cli.js list --pack "<整合包版本目录>"          # 列出章节；--pack 第一次给过后会记住
+node tools/quest-cli.js show <章节>                               # 查看布局网格、任务坐标 / 条件 / 奖励 / 依赖
+node tools/quest-cli.js add-quest --chapter <章节> --x 3 --y 2 --title "标题" ^
+    --task "type=item,item=minecraft:oak_log,count=16" --reward "type=xp_levels,xp_levels=5" --preview
+node tools/quest-cli.js preview <章节> --out <png> [--full]      # 截图，默认截画布，--full 截整个页面
+```
+
+其余写入命令：`add-chapter`、`add-task`、`add-reward`、`dep`、`move`。所有写入命令都会先把原文件备份到 `%LOCALAPPDATA%\ftb-quests-backups\<时间>\`，写入后回读校验。
+
 ## 说明
 
 - 没载入整合包时，物品图标与中文名从在线 1.20.1 原版材质（jsDelivr）读取，离线则退回英文 ID 与色块占位。
