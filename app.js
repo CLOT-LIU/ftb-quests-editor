@@ -43,6 +43,8 @@
   const el = {};
   const view = new Map();       // 任务 id -> 画布上的元素记录
   let viewLines = [];           // 依赖线记录
+  const iconRotators = new Map(); // 任务 id -> 多条件图标轮播记录
+  let iconRotateTimer = null;
   let langTable = null;         // 物品中文名
   let tooltipTimer = 0;
   let coordInputs = null;       // 属性面板里的 X / Y 输入框
@@ -160,13 +162,37 @@
       .then((res) => (res.ok ? res.json() : null))
       .then((json) => {
         if (!json) return;
-        langTable = json;
-        if (state.chapters.length) {
-          renderChapterList();
-          renderCanvas();
-        }
+        langTable = { ...json, ...(langTable || {}) };
+        refreshLocalizedText();
       })
       .catch(() => { /* 离线时退化为英文 id */ });
+  }
+
+  // 模组 jar / 资源包 / kubejs 里的 assets/<ns>/lang/zh_cn.json，
+  // 没有中文的模组用 en_us 兜底，避免把 id 硬转成 "Prism Solution Bucket" 这类伪英文名
+  async function loadModLanguages() {
+    const res = window.MCResources;
+    if (!res || typeof res.readLangTable !== "function") return;
+    try {
+      const zh = await res.readLangTable("zh_cn");
+      if (zh && Object.keys(zh).length) {
+        langTable = { ...(langTable || {}), ...zh };
+      }
+      const en = await res.readLangTable("en_us");
+      if (en && Object.keys(en).length) {
+        // 中文已有同名 key 时不覆盖
+        const merged = { ...en, ...(langTable || {}) };
+        langTable = merged;
+      }
+      refreshLocalizedText();
+    } catch (error) { /* 语言文件不可用时保持原样 */ }
+  }
+
+  function refreshLocalizedText() {
+    if (!state.chapters.length) return;
+    renderChapterList();
+    renderCanvas();
+    renderInspector();
   }
 
   /* ================= 载入数据 ================= */
@@ -282,6 +308,10 @@
 
     failedIcons.clear();
     window.MCModel3D?.reset();
+
+    // 合并模组自带的语言文件：原版表来自 CDN，模组物品名只能从各自 jar 里取
+    await loadModLanguages();
+
     if (questsHandle) {
       state.rootHandle = questsHandle;
       const files = [];
@@ -573,6 +603,7 @@
     if (shapeRootEl) shapeRootEl.textContent = "";
     view.clear();
     viewLines = [];
+    resetIconRotation(); // 画布重建，旧的节点 DOM 已废弃
 
     const chapter = state.selectedChapter;
     el.emptyHint.classList.toggle("hidden", Boolean(chapter));
@@ -742,12 +773,23 @@
     iconWrap.style.top = `${cy}px`;
     iconWrap.style.width = `${diameter}px`;
     iconWrap.style.height = `${diameter}px`;
-    const iconId = isLink
+    const rawIcon = isLink
       ? normalizeItemId(quest.icon) || (target ? questIconId(target.quest) : "")
       : questIconId(quest);
-    iconWrap.appendChild(createIconInner(iconId, Math.max(14, Math.round(diameter * CFG.ICON_SCALE))));
+    const iconPx = Math.max(14, Math.round(diameter * CFG.ICON_SCALE));
+    iconWrap.dataset.icon = rawIcon;
+    iconWrap.appendChild(createIconInner(rawIcon, iconPx));
     if (isLink) iconWrap.classList.add("linkIcon");
     el.nodesLayer.appendChild(iconWrap);
+
+    // 多个任务条件时轮流显示各自物品图标（显式 icon 的任务不轮播）
+    if (!isLink) {
+      const iconIds = questIconIds(quest);
+      if (iconIds.length > 1) {
+        iconRotators.set(quest.id, { iconWrap, ids: iconIds, index: 0, px: iconPx });
+        ensureIconRotation();
+      }
+    }
 
     // 标题
     const label = document.createElement("div");
@@ -1421,13 +1463,8 @@
       box.appendChild(sub);
     }
 
-    const desc = (quest.description || []).join("\n").trim();
-    if (desc) {
-      const descEl = document.createElement("div");
-      descEl.className = "ttDesc";
-      descEl.innerHTML = parseMc(desc).replace(/\{@pagebreak\}/g, "<br>");
-      box.appendChild(descEl);
-    }
+    const descEl = renderDescription(quest.description || []);
+    if (descEl) box.appendChild(descEl);
 
     const tasks = quest.tasks || [];
     if (tasks.length) {
@@ -1452,6 +1489,201 @@
 
     box.classList.remove("hidden");
     moveTooltip(event);
+  }
+
+  /* -------- 描述富文本：{image:...} 图片 / {...} 组件(change_page) / {@pagebreak} 分页 -------- */
+
+  // FTB 的 description 是字符串数组，游戏内每个元素独立解析（行与行之间颜色不继承）。
+  // 这里逐行单独走 parseMc，最后按 {@pagebreak} 分页，避免颜色/文本效果跨行、跨页泄漏。
+  function renderDescription(lines) {
+    const list = Array.isArray(lines)
+      ? lines.map((v) => String(v ?? ""))
+      : String(lines ?? "").split("\n");
+
+    let start = 0;
+    let end = list.length;
+    while (start < end && !list[start].trim()) start++;
+    while (end > start && !list[end - 1].trim()) end--;
+    if (start >= end) return null;
+
+    const wrap = document.createElement("div");
+    wrap.className = "ttDesc";
+    const addPageBreak = () => {
+      const hr = document.createElement("div");
+      hr.className = "ttPageBreak";
+      wrap.appendChild(hr);
+    };
+
+    for (let i = start; i < end; i++) {
+      const line = list[i];
+      if (line.trim() === "{@pagebreak}") { addPageBreak(); continue; }
+      const pieces = line.split("{@pagebreak}");
+      pieces.forEach((piece, p) => {
+        if (p > 0) addPageBreak();
+        if (piece) appendRichText(wrap, piece);
+      });
+      // 行间换行交给 pre-wrap 呈现，空行就是一个空行高度
+      if (i < end - 1) wrap.appendChild(document.createTextNode("\n"));
+    }
+    return wrap;
+  }
+
+  function appendRichText(container, text) {
+    for (const part of scanRichText(text)) {
+      if (part.type === "text") {
+        if (!part.value) continue;
+        const span = document.createElement("span");
+        span.innerHTML = parseMc(part.value);
+        container.appendChild(span);
+      } else if (part.type === "image") {
+        container.appendChild(buildDescImage(part));
+      } else if (part.type === "component") {
+        container.appendChild(buildDescComponent(part.data));
+      }
+    }
+  }
+
+  // 把文本切成 普通文本 / {image:...} / {...} 组件 三类片段
+  function scanRichText(text) {
+    const parts = [];
+    let buf = "";
+    let i = 0;
+    while (i < text.length) {
+      if (text[i] !== "{") { buf += text[i++]; continue; }
+      const end = matchBrace(text, i);
+      if (end < 0) { buf += text[i++]; continue; }
+      const part = parseRichBlock(text.slice(i + 1, end));
+      if (!part) { buf += text.slice(i, end + 1); i = end + 1; continue; }
+      if (buf) { parts.push({ type: "text", value: buf }); buf = ""; }
+      parts.push(part);
+      i = end + 1;
+    }
+    if (buf) parts.push({ type: "text", value: buf });
+    return parts;
+  }
+
+  // 从 start 处的 { 找到配对的 }，跳过字符串字面量里的括号
+  function matchBrace(text, start) {
+    let depth = 0;
+    let inStr = false;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (inStr) {
+        if (ch === "\\") i++;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (!depth) return i;
+      }
+    }
+    return -1;
+  }
+
+  function parseRichBlock(inner) {
+    const s = String(inner).trim();
+    if (!s) return null;
+
+    // 图片：{image:ftb:textures/ftb1.png width:100 height:60 align:center}
+    if (/^image\s*:/i.test(s)) {
+      const tokens = s.replace(/^image\s*:/i, "").trim().split(/\s+/);
+      const ref = tokens.shift() || "";
+      if (!ref) return null;
+      const opts = {};
+      for (const token of tokens) {
+        const m = /^([a-z_]+):(.*)$/i.exec(token);
+        if (m) opts[m[1].toLowerCase()] = m[2];
+      }
+      return {
+        type: "image",
+        ref,
+        width: Number(opts.width) || 0,
+        height: Number(opts.height) || 0,
+        align: String(opts.align || "center").toLowerCase(),
+      };
+    }
+
+    // 富文本组件：{ "text": "...", "underlined": "true", "clickEvent": { "action": "change_page", "value": "..." } }
+    if (s[0] === '"' || s[0] === "{") {
+      let data = null;
+      try { data = JSON.parse(inner); } catch (error) { data = null; }
+      if (!data && window.SNBT) {
+        try { data = SNBT.parse(`{${inner}}`); } catch (error) { data = null; }
+      }
+      if (!data || typeof data !== "object") return null;
+      if (!("text" in data) && !("translate" in data)) return null;
+      return { type: "component", data };
+    }
+    return null;
+  }
+
+  function buildDescImage(part) {
+    const box = document.createElement("div");
+    box.className = "ttImage";
+    box.dataset.align = part.align;
+    const img = document.createElement("img");
+    img.alt = part.ref;
+    img.decoding = "async";
+    if (part.width) img.style.width = `${part.width}px`;
+    if (part.height) img.style.height = `${part.height}px`;
+    box.appendChild(img);
+
+    const res = window.MCResources;
+    const ref = res ? res.parseRef(part.ref) : null;
+    const texKey = ref ? res.resolveKey(res.key(ref.ns, ref.path)) : "";
+    if (!texKey || !res.has(texKey)) {
+      box.classList.add("missing");
+      return box;
+    }
+    const load = typeof res.displayUrl === "function" ? res.displayUrl(texKey) : res.blobUrl(texKey);
+    load.then((url) => {
+      if (!url || !img.isConnected) return;
+      img.src = url;
+    }).catch(() => box.classList.add("missing"));
+    return box;
+  }
+
+  function buildDescComponent(data) {
+    const span = document.createElement("span");
+    span.className = "ttRichText";
+    span.innerHTML = parseMc(data.text != null ? String(data.text) : String(data.translate || ""));
+
+    const yes = (v) => v === true || v === "true";
+    if (yes(data.underlined)) span.classList.add("underlined");
+    if (yes(data.bold)) span.classList.add("bold");
+    if (yes(data.italic)) span.classList.add("italic");
+    if (yes(data.strikethrough)) span.classList.add("strikethrough");
+    if (data.color) span.classList.add(...mcColorClasses(String(data.color)));
+
+    const click = data.clickEvent || {};
+    const action = String(click.action || click.Action || "");
+    const value = click.value != null ? String(click.value) : String(click.Value ?? "");
+    if (action === "change_page" && value) {
+      span.classList.add("questLink");
+      span.dataset.quest = value;
+      span.title = "点击跳转到目标任务";
+      span.addEventListener("click", (event) => {
+        event.preventDefault();
+        jumpToQuest(value);
+      });
+    }
+    return span;
+  }
+
+  // MC 颜色名 / #RRGGBB / 单字符颜色码 → 可用的 class
+  const MC_COLOR_NAMES = {
+    black: "0", dark_blue: "1", dark_green: "2", dark_aqua: "3", dark_red: "4",
+    dark_purple: "5", gold: "6", gray: "7", dark_gray: "8", blue: "9",
+    green: "a", aqua: "b", red: "c", light_purple: "d", yellow: "e", white: "f",
+  };
+
+  function mcColorClasses(value) {
+    const v = String(value).trim().toLowerCase();
+    const code = MC_COLOR_NAMES[v] || (/^[0-9a-f]$/.test(v) ? v : "");
+    return code ? [`mc-${code}`] : [];
   }
 
   function tooltipSection(text) {
@@ -2193,16 +2425,83 @@
     const withItem = tasks.find((entry) => normalizeItemId(entry.item));
     if (withItem) return normalizeItemId(withItem.item);
     for (const task of tasks) {
-      const def = TASK_DEFAULT_ICONS[taskShortType(task)];
+      const def = TASK_DEFAULT_ICONS[taskShortType(task)] || typeIconRef(task.type);
       if (def) return def;
     }
     return "";
   }
 
+  // 任务节点要显示的图标列表：显式 icon 优先且不轮播；
+  // 否则按 FTB 的行为收集所有条件物品，多个时在节点上轮流显示。
+  function questIconIds(quest) {
+    const own = normalizeItemId(quest.icon);
+    if (own) return [own];
+    const ids = [];
+    const push = (value) => {
+      const id = normalizeItemId(value);
+      if (id && !ids.includes(id)) ids.push(id);
+    };
+    for (const task of quest.tasks || []) push(task.item || task.icon);
+    if (!ids.length) {
+      for (const task of quest.tasks || []) {
+        const def = TASK_DEFAULT_ICONS[taskShortType(task)] || typeIconRef(task.type);
+        if (def) { push(def); break; }
+      }
+    }
+    return ids;
+  }
+
+  /* -------- 多任务条件的节点图标轮播（对齐 FTB：1 秒切换一次） -------- */
+  function resetIconRotation() {
+    iconRotators.clear();
+    if (iconRotateTimer) {
+      clearInterval(iconRotateTimer);
+      iconRotateTimer = null;
+    }
+  }
+
+  function ensureIconRotation() {
+    if (iconRotateTimer || !iconRotators.size) return;
+    iconRotateTimer = setInterval(tickIconRotation, 1000);
+  }
+
+  function tickIconRotation() {
+    let alive = 0;
+    for (const [questId, rotator] of iconRotators) {
+      if (!rotator.iconWrap.isConnected) {
+        iconRotators.delete(questId);
+        continue;
+      }
+      alive++;
+      rotator.index = (rotator.index + 1) % rotator.ids.length;
+      const iconId = rotator.ids[rotator.index];
+      rotator.iconWrap.textContent = "";
+      rotator.iconWrap.dataset.icon = iconId;
+      rotator.iconWrap.appendChild(createIconInner(iconId, rotator.px));
+    }
+    if (!alive) resetIconRotation();
+  }
+
   function entryIconId(entry) {
     const id = normalizeItemId(entry?.item) || normalizeItemId(entry?.icon);
     if (id) return id;
-    return TASK_DEFAULT_ICONS[taskShortType(entry)] || "";
+    return TASK_DEFAULT_ICONS[taskShortType(entry)] || typeIconRef(entry?.type) || "";
+  }
+
+  // 第三方任务/奖励类型的图标约定放在 textures/icons/<name>，
+  // 如 sdmshop:money -> sdmshoprework:icons/money。类型命名空间与实际 jar 不一致时
+  // 由 resolveKey 的"按路径兜底"纠正。
+  function typeIconRef(type) {
+    const short = String(type || "").replace(/^ftbquests:/i, "").trim();
+    const colon = short.indexOf(":");
+    if (colon <= 0) return "";
+    const ns = short.slice(0, colon);
+    const name = short.slice(colon + 1);
+    if (!name || name.includes("/")) return "";
+    const res = window.MCResources;
+    if (!res) return "";
+    const key = res.resolveKey(res.key(ns, `icons/${name}`));
+    return res.has(key) ? `${ns}:icons/${name}` : "";
   }
 
   function itemName(id) {
@@ -2211,8 +2510,13 @@
     const parts = raw.split(":");
     const ns = parts.length > 1 ? parts[0] : "minecraft";
     const name = parts.length > 1 ? parts[1] : parts[0];
-    if (ns === "minecraft" && langTable) {
-      const keys = [`item.minecraft.${name}`, `block.minecraft.${name}`, `entity.minecraft.${name}`];
+    if (langTable) {
+      // 任意命名空间都查：模组语言文件里的 key 形如 item.<ns>.<path>
+      const bare = name.replace(/^[a-z]+\//, "");
+      const keys = [
+        `item.${ns}.${name}`, `block.${ns}.${name}`, `entity.${ns}.${name}`,
+        `item.${ns}.${bare}`, `block.${ns}.${bare}`,
+      ];
       for (const key of keys) {
         if (langTable[key]) return langTable[key];
       }
@@ -2272,8 +2576,11 @@
         return "观察任务条件";
       case "gamestage":
         return `解锁阶段 ${task.stage || ""}`;
-      default:
-        return type ? `${type}` : "未知任务条件";
+      default: {
+        // FTB 约定：任务/奖励类型名在语言文件里是 ftbquests.task.<ns>.<name>（冒号换成点）
+        const name = typeDisplayName("task", type);
+        return name || type || "未知任务条件";
+      }
     }
   }
 
@@ -2302,9 +2609,31 @@
         return "执行命令奖励";
       case "toast":
         return "提示消息";
-      default:
-        return type || "奖励";
+      default: {
+        const name = typeDisplayName("reward", type);
+        return name || type || "奖励";
+      }
     }
+  }
+
+  // 第三方任务/奖励类型（如 sdmshop:money）的显示名。
+  // FTB 把类型 id 的 ":" 换成 "." 后作为语言文件的 key：
+  //   ftbquests.task.sdmshop.money / ftbquests.reward.sdmshop.money
+  function typeDisplayName(kind, type) {
+    const raw = String(type || "").trim();
+    if (!raw || !langTable) return "";
+    const short = raw.replace(/^ftbquests:/i, "");
+    const dotted = short.replace(/[:.]/g, ".");
+    const keys = [
+      `ftbquests.${kind}.${dotted}`,
+      `ftbquests.${kind}.${short}`,
+      `${kind}.${dotted}`,
+    ];
+    for (const key of keys) {
+      const value = langTable[key];
+      if (typeof value === "string" && value) return value;
+    }
+    return "";
   }
 
   /* ================= MC 文本 / 杂项 ================= */

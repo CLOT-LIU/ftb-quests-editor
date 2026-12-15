@@ -12,6 +12,7 @@
   const models = new Map();    // "ns:item/xxx" -> 模型 json 的来源，用于查物品真正引用的贴图
   const geos = new Map();      // "ns:xxx" -> GeckoLib geo.json 的来源（builtin/entity 物品的真实几何体）
   const metas = new Map();     // 纹理 key -> 同名 .png.mcmeta 的来源（动画/长图信息）
+  const langs = new Map();     // "ns:zh_cn" -> 语言文件来源数组（多个 mod 可能各有同名 ns 的 lang）
   const metaByPath = new Map();// mcmeta 纹理路径 -> key，用于命名空间笔误兜底
   const urlCache = new Map();   // key -> Promise<string|null>
   const modelCache = new Map(); // 模型 key -> Promise<textures>
@@ -24,6 +25,12 @@
     const k = key(ns, texturePath);
     metas.set(k, entry);
     metaByPath.set(k.slice(k.indexOf(":") + 1), k);
+  }
+
+  function pushLang(k, entry) {
+    const list = langs.get(k);
+    if (list) list.push(entry);
+    else langs.set(k, [entry]);
   }
 
   function key(ns, texturePath) {
@@ -119,8 +126,14 @@
         const match = name.match(/assets\/([^/]+)\/geo\/(.+)\.geo\.json$/i);
         if (match) geos.set(key(match[1], match[2]), { kind: "zip", zipFile, method, compSize, localOffset });
       } else if (name.endsWith(".json")) {
-        const match = name.match(/assets\/([^/]+)\/models\/(.+)\.json$/i);
-        if (match) models.set(key(match[1], match[2]), { kind: "zip", zipFile, method, compSize, localOffset });
+        const langMatch = name.match(/assets\/([^/]+)\/lang\/([a-z]{2}(?:_[a-z]{2,})?)\.json$/i);
+        if (langMatch) {
+          pushLang(`${langMatch[1].toLowerCase()}:${langMatch[2].toLowerCase()}`,
+            { kind: "zip", zipFile, method, compSize, localOffset });
+        } else {
+          const match = name.match(/assets\/([^/]+)\/models\/(.+)\.json$/i);
+          if (match) models.set(key(match[1], match[2]), { kind: "zip", zipFile, method, compSize, localOffset });
+        }
       }
       p += 46 + nameLen + extraLen + commentLen;
     }
@@ -216,6 +229,50 @@
           }
         }
       }
+
+      const follow = async (ref) => {
+        if (typeof ref !== "string" || !ref) return null;
+        const c = ref.indexOf(":");
+        const fNs = c >= 0 ? ref.slice(0, c) : ns;
+        const fPath = c >= 0 ? ref.slice(c + 1) : ref;
+        const sub = await modelData(fNs, fPath, depth + 1);
+        return sub && sub.found ? sub : null;
+      };
+
+      // Forge 分视角模型：GUI 图标取 perspectives.gui（缺省退回 base），
+      // 否则只沿 parent 链拿不到手持物品的几何与贴图，会退化成首字母占位。
+      if (json.loader === "forge:separate_transforms") {
+        const guiRef = json.perspectives && json.perspectives.gui && json.perspectives.gui.parent;
+        const sub = (await follow(guiRef)) || (await follow(json.base && json.base.parent));
+        if (sub) {
+          return {
+            ...sub,
+            textures: { ...result.textures, ...sub.textures },
+            display: { ...result.display, ...sub.display },
+            loader: "",
+          };
+        }
+      }
+
+      // Forge 流体容器（桶）：几何与"桶"贴图来自 parent（forge:item/bucket*），
+      // 流体贴图按约定命名为 block/<fluid>_still，补上后桶身才能显示内容物。
+      if (json.loader === "forge:fluid_container") {
+        const fluid = String(json.fluid || "");
+        if (fluid) {
+          const c = fluid.indexOf(":");
+          const fNs = c >= 0 ? fluid.slice(0, c) : ns;
+          const fName = c >= 0 ? fluid.slice(c + 1) : fluid;
+          for (const candidate of [`block/${fName}_still`, `block/${fName}`, `item/${fName}_bucket`]) {
+            const k = key(fNs, candidate);
+            if (index.has(k)) {
+              result.textures = { ...result.textures, fluid: k, layer0: result.textures.layer0 || k };
+              break;
+            }
+          }
+        }
+        return result;
+      }
+
       return result;
     })();
     modelCache.set(cacheKey, task);
@@ -353,6 +410,15 @@
         const found = [];
         await walkFiles(geoDir, "", ".geo.json", found);
         for (const item of found) geos.set(key(ns, item.path), { kind: "file", file: item.handle });
+      }
+      const langDir = await dirOrNull(child, "lang");
+      if (langDir) {
+        const found = [];
+        await walkFiles(langDir, "", ".json", found);
+        for (const item of found) {
+          pushLang(`${String(ns).toLowerCase()}:${item.path.toLowerCase()}`,
+            { kind: "file", file: item.handle });
+        }
       }
     }
     stats.files += added;
@@ -781,5 +847,30 @@
     return task;
   }
 
-  root.MCResources = { index, stats, key, parseRef, has, resolveKey, scanRoot, indexZip, blobUrl, itemTexture, modelData, geoData, textureMeta, displayUrl };
+  // ------------------------------------------------------------------ 语言文件
+  // 合并所有已索引的 assets/<ns>/lang/<locale>.json（模组 jar + 资源包 + kubejs），
+  // 供物品中文名查询；缺中文的模组可再用 en_us 兜底。
+  async function readLangTable(locale) {
+    const out = {};
+    const loc = String(locale || "zh_cn").toLowerCase();
+    const tasks = [];
+    for (const [k, entries] of langs) {
+      if (!k.endsWith(`:${loc}`)) continue;
+      for (const entry of entries) tasks.push(entry);
+    }
+    // 并发读取但按索引顺序合并，保证"后加载的资源包覆盖前面的模组"
+    const results = await Promise.all(tasks.map(async (entry) => {
+      try {
+        return JSON.parse(await readText(entry));
+      } catch (error) {
+        return null;
+      }
+    }));
+    for (const json of results) {
+      if (json && typeof json === "object") Object.assign(out, json);
+    }
+    return out;
+  }
+
+  root.MCResources = { index, stats, key, parseRef, has, resolveKey, scanRoot, indexZip, blobUrl, itemTexture, modelData, geoData, textureMeta, displayUrl, readLangTable };
 })(typeof window !== "undefined" ? window : globalThis);

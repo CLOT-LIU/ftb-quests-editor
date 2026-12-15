@@ -1129,6 +1129,49 @@ details.snbtBox .field {
   white-space: pre-wrap;
 }
 
+/* 描述里的分页分隔（对应 {@pagebreak}） */
+.ttPageBreak {
+  margin: 8px 0 6px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.16);
+}
+
+/* 描述里的图片：{image:... width: height: align:} */
+.ttImage {
+  margin: 4px 0;
+}
+
+.ttImage[data-align="left"] { text-align: left; }
+.ttImage[data-align="center"] { text-align: center; }
+.ttImage[data-align="right"] { text-align: right; }
+
+.ttImage img {
+  max-width: 100%;
+  vertical-align: middle;
+  image-rendering: pixelated;
+  border-radius: 2px;
+}
+
+.ttImage.missing img { display: none; }
+
+.ttImage.missing::after {
+  content: "（图片未找到：需要载入整合包资源包）";
+  color: #7a8391;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* 描述里的富文本组件（含 change_page 跳转） */
+.ttRichText.underlined { text-decoration: underline; }
+.ttRichText.strikethrough { text-decoration: line-through; }
+.ttRichText.bold { font-weight: 600; }
+.ttRichText.italic { font-style: italic; }
+
+.ttRichText.questLink {
+  color: #6fc3ff;
+  cursor: pointer;
+}
+.ttRichText.questLink:hover { color: #a5deff; }
+
 .ttSection {
   margin-top: 6px;
   padding-top: 5px;
