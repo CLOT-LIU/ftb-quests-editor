@@ -1,6 +1,9 @@
 /* 物品 / 方块的 3D 图标渲染。
    按 Minecraft 的模型格式（elements + parent 链 + display 视角变换）画等轴测视图，
    让方块和自定义几何模型的图标与游戏内一致，而不是把贴图平面铺在图标框里。
+   对 GeckoLib 的 builtin/entity 物品（如 ars_nouveau:imbuement_chamber），
+   像 Blockbench 一样读取 assets/<ns>/geo/<name>.geo.json 拿真实几何体与 UV 来渲染，
+   避免退回 block cube_all 把整张图集糊成立方体。
    只有能确定是几何模型时才返回图片；平面物品（item/generated）返回 null，交给调用方用平面贴图。 */
 (function (root) {
   "use strict";
@@ -68,6 +71,28 @@
     return add(rotateAxis(sub(v, origin), rotation.axis || "y", rotation.angle), origin);
   }
 
+  // 三轴欧拉旋转（Bedrock/GeckoLib  bone / cube 的 rotation:[rx,ry,rz]），绕 pivot。
+  // 顺序 X -> Y -> Z（对顶点先 X 再 Y 再 Z），与 Minecraft ModelRenderer 的约定一致。
+  function rotateEuler(v, pivot, rot) {
+    if (!rot || (!rot[0] && !rot[1] && !rot[2])) return v;
+    let d = sub(v, Array.isArray(pivot) ? pivot : [0, 0, 0]);
+    d = rotateAxis(d, "x", rot[0] || 0);
+    d = rotateAxis(d, "y", rot[1] || 0);
+    d = rotateAxis(d, "z", rot[2] || 0);
+    return add(d, Array.isArray(pivot) ? pivot : [0, 0, 0]);
+  }
+
+  // 把骨骼自身（及所有父骨骼）的旋转依次施加到 point 上（point 在 boneName 的局部空间）。
+  function applyBoneChain(point, boneName, bonesByName, depth) {
+    if (depth > 16) return point;
+    const bone = bonesByName[boneName];
+    if (!bone) return point;
+    let p = point;
+    if (Array.isArray(bone.rotation)) p = rotateEuler(p, bone.pivot, bone.rotation);
+    if (bone.parent) p = applyBoneChain(p, bone.parent, bonesByName, depth + 1);
+    return p;
+  }
+
   function resolveTextureRef(ref, textures, depth = 0) {
     if (typeof ref !== "string" || !ref || depth > 8) return null;
     if (ref.startsWith("#")) {
@@ -98,7 +123,12 @@
 
     let elements = Array.isArray(data.elements) && data.elements.length ? data.elements : null;
     if (!elements) {
-      const cube = CUBE_PARENTS[builtinPath];
+      let cube = CUBE_PARENTS[builtinPath];
+      if (!cube) {
+        // 渲染层后缀不改变几何体：cube_all_cutout / cube_all_cutout_mipped / cube_all_translucent 等同 cube_all
+        const stripped = builtinPath.replace(/_(cutout_mipped|cutout|translucent|mirrored)$/, "");
+        if (stripped !== builtinPath) cube = CUBE_PARENTS[stripped];
+      }
       if (!cube) return null;          // item/generated、builtin/entity、block/cross 等都不是几何体
       elements = [makeCube(cube)];
     }
@@ -172,7 +202,8 @@
   }
 
   function loadImage(res, texKey) {
-    return res.blobUrl(texKey).then((url) => {
+    const getter = typeof res.displayUrl === "function" ? res.displayUrl : res.blobUrl;
+    return getter.call(res, texKey).then((url) => {
       if (!url) return null;
       return new Promise((resolve) => {
         const img = new Image();
@@ -183,41 +214,112 @@
     }).catch(() => null);
   }
 
-  async function draw(itemId) {
-    const res = root.MCResources;
-    if (!res || !res.modelData) return null;
-    if (typeof document === "undefined") return null;
+  // --------------------------------------------------------------- GeckoLib geo
+  // 把 geo 单个面的 {uv:[u,v], uv_size:[w,h]} 转成 [u,v,u+w,v+h]（w/h 可为负，表示翻转）。
+  function geoFaceUv(f) {
+    const u = Array.isArray(f.uv) ? f.uv[0] : 0;
+    const v = Array.isArray(f.uv) ? f.uv[1] : 0;
+    const w = Array.isArray(f.uv_size) ? f.uv_size[0] : 0;
+    const h = Array.isArray(f.uv_size) ? f.uv_size[1] : 0;
+    return [u, v, u + w, v + h];
+  }
 
-    const colon = itemId.indexOf(":");
-    const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
-    const name = colon >= 0 ? itemId.slice(colon + 1) : itemId;
+  // 把 geo.json 展平成统一的 quad 列表。返回 { quads, model } 或 null。
+  function buildGeoModel(geo, name, ns, res, displayGui) {
+    const bones = Array.isArray(geo.bones) ? geo.bones : [];
+    if (!bones.length) return null;
+    const textureSize = [geo.textureWidth || 16, geo.textureHeight || 16];
+    const bonesByName = Object.create(null);
+    for (const b of bones) bonesByName[b.name] = b;
 
-    let model = null;
-    for (const dir of ["item", "block"]) {
-      const data = await res.modelData(ns, `${dir}/${name}`);
-      model = interpretModel(data);
-      if (model) break;
+    // geo 自身不引用纹理，按约定找 block/<name> / item/<name> / entity/<name>。
+    let texRef = null;
+    for (const c of [`block/${name}`, `item/${name}`, `entity/${name}`]) {
+      const k = res.resolveKey(res.key(ns, c));
+      if (typeof res.has === "function" ? res.has(k) : true) { texRef = { ns, path: c }; break; }
     }
-    if (!model) return null;
+    if (!texRef) return null;
 
-    // 收集所有可见面所需的贴图
-    const faces = [];
+    // geo 坐标原点在模型中心（0），Minecraft 元素空间原点在角（0..16），整体 +8 平移对齐。
+    const GEO_OFFSET = 8;
+    const quads = [];
+
+    for (const bone of bones) {
+      const cubes = Array.isArray(bone.cubes) ? bone.cubes : [];
+      for (const cube of cubes) {
+        const o = Array.isArray(cube.origin) ? cube.origin : [0, 0, 0];
+        const s = Array.isArray(cube.size) ? cube.size : [0, 0, 0];
+        const inflate = typeof cube.inflate === "number" ? cube.inflate : 0;
+        const from = [o[0] - inflate, o[1] - inflate, o[2] - inflate];
+        const to = [o[0] + s[0] + inflate, o[1] + s[1] + inflate, o[2] + s[2] + inflate];
+        const faces = cube.uv || {};
+        const cubePivot = Array.isArray(cube.pivot) ? cube.pivot : (Array.isArray(bone.pivot) ? bone.pivot : [0, 0, 0]);
+        const cubeRot = Array.isArray(cube.rotation) ? cube.rotation : null;
+
+        for (const dir of Object.keys(FACE_UV_BASIS)) {
+          const f = faces[dir];
+          if (!f) continue;
+          const q = buildQuad({ from, to }, dir, { uv: geoFaceUv(f) }, textureSize);
+
+          // 先在骨骼局部空间取 4 个角点，烘焙 cube 自身旋转 + 整条骨骼链的旋转，再平移到模型空间。
+          const c0 = q.corner;
+          const c1 = add(q.corner, q.du);
+          const c2 = add(add(q.corner, q.du), q.dv);
+          const c3 = add(q.corner, q.dv);
+          const tx = (p) => {
+            let v = p;
+            if (cubeRot) v = rotateEuler(v, cubePivot, cubeRot);
+            v = applyBoneChain(v, bone.name, bonesByName, 0);
+            return [v[0] + GEO_OFFSET, v[1], v[2] + GEO_OFFSET];
+          };
+          const t = [tx(c0), tx(c1), tx(c2), tx(c3)];
+          quads.push({
+            corner: t[0],
+            du: sub(t[1], t[0]),
+            dv: sub(t[3], t[0]),
+            uv: q.uv,
+            dir,
+            ref: texRef,
+            rotation: null,
+          });
+        }
+      }
+    }
+    if (!quads.length) return null;
+
+    const rotation = displayGui && Array.isArray(displayGui.rotation) ? displayGui.rotation : [0, 0, 0];
+    const guiScale = displayGui && Array.isArray(displayGui.scale) ? displayGui.scale : [1, 1, 1];
+    return { quads, model: { rotation, guiScale, textureSize } };
+  }
+
+  // --------------------------------------------------------- 标准模型 -> quads
+  function buildStandardQuads(model) {
+    const quads = [];
     for (const element of model.elements) {
       const faceList = element && typeof element.faces === "object" && element.faces ? element.faces : {};
       for (const [dir, face] of Object.entries(faceList)) {
         if (!FACE_UV_BASIS[dir] || !face) continue;
         const ref = resolveTextureRef(face.texture || "#particle", model.textures);
         if (!ref) continue;
-        faces.push({ element, dir, face, ref });
+        const q = buildQuad(element, dir, face, model.textureSize);
+        quads.push({ corner: q.corner, du: q.du, dv: q.dv, uv: q.uv, dir, ref, rotation: q.rotation });
       }
     }
-    if (!faces.length) return null;
+    return quads;
+  }
 
-    const keys = [...new Set(faces.map((f) => res.resolveKey(res.key(f.ref.ns, f.ref.path))))];
+  // ----------------------------------------------- 统一投影 + 画家算法 + 仿射贴图
+  // quads: [{ corner, du, dv, uv:[0..1], dir, ref, rotation }]
+  // model: { rotation:[rx,ry,rz], guiScale:[sx,sy,sz] }
+  async function renderQuads(quads, model, res) {
+    if (!quads.length) return null;
+
+    const keys = [...new Set(quads.map((q) => res.resolveKey(res.key(q.ref.ns, q.ref.path))))];
     const loaded = new Map();
     await Promise.all(keys.map(async (k) => {
       loaded.set(k, await loadImage(res, k));
     }));
+    if (!loaded.size) return null;
 
     const canvas = document.createElement("canvas");
     canvas.width = RENDER_SIZE;
@@ -226,25 +328,24 @@
     if (!ctx) return null;
     ctx.imageSmoothingEnabled = false;
 
-    // 计算投影后的包围盒，用于居中与缩放
     const prepared = [];
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
 
-    for (const item of faces) {
-      const quad = buildQuad(item.element, item.dir, item.face, model.textureSize);
-      const img = loaded.get(res.resolveKey(res.key(item.ref.ns, item.ref.path)));
+    for (const q of quads) {
+      const img = loaded.get(res.resolveKey(res.key(q.ref.ns, q.ref.path)));
       if (!img) continue;
 
-      const p0 = projectPoint(quad.corner, { ...model, __rotation: quad.rotation });
-      const p1 = projectPoint(add(quad.corner, quad.du), { ...model, __rotation: quad.rotation });
-      const p3 = projectPoint(add(quad.corner, quad.dv), { ...model, __rotation: quad.rotation });
-      const p2 = projectPoint(add(add(quad.corner, quad.du), quad.dv), { ...model, __rotation: quad.rotation });
+      const ctxModel = { ...model, __rotation: q.rotation };
+      const p0 = projectPoint(q.corner, ctxModel);
+      const p1 = projectPoint(add(q.corner, q.du), ctxModel);
+      const p3 = projectPoint(add(q.corner, q.dv), ctxModel);
+      const p2 = projectPoint(add(add(q.corner, q.du), q.dv), ctxModel);
 
       // 法线朝外时才是正面（du × dv 取反）
-      const normal = cross(quad.du, quad.dv);
+      const normal = cross(q.du, q.dv);
       const n0 = rotateAxis(normal, "y", model.rotation[1] || 0);
       const n1 = rotateAxis(n0, "x", model.rotation[0] || 0);
       if (n1[2] >= 0) continue;         // 背面剔除
@@ -255,7 +356,7 @@
         if (p.y < minY) minY = p.y;
         if (p.y > maxY) maxY = p.y;
       }
-      prepared.push({ quad, dir: item.dir, img, p0, p1, p2, p3, depth: (p0.z + p1.z + p2.z + p3.z) / 4 });
+      prepared.push({ quad: q, dir: q.dir, img, p0, p1, p2, p3, depth: (p0.z + p1.z + p2.z + p3.z) / 4 });
     }
     if (!prepared.length) return null;
 
@@ -327,6 +428,48 @@
     }
 
     return canvas.toDataURL("image/png");
+  }
+
+  async function draw(itemId) {
+    const res = root.MCResources;
+    if (!res || !res.modelData) return null;
+    if (typeof document === "undefined") return null;
+
+    const colon = itemId.indexOf(":");
+    const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
+    const name = colon >= 0 ? itemId.slice(colon + 1) : itemId;
+
+    let model = null;
+    let itemGui = null;
+    let entityItem = false;
+    for (const dir of ["item", "block"]) {
+      const data = await res.modelData(ns, `${dir}/${name}`);
+      // builtin/entity 的物品模型没有可渲染的 elements，真实几何体在 geo.json 里
+      if (dir === "item" && data.found) {
+        const builtin = String(data.builtin || "");
+        if (builtin.includes("builtin/entity")) {
+          entityItem = true;
+          itemGui = data.display?.gui || null;
+        }
+      }
+      model = interpretModel(data);
+      if (model) break;
+    }
+
+    // GeckoLib 动态模型：优先用 geo.json 渲染；失败（没 geo / 没贴图）再退回普通模型路径
+    if (entityItem && typeof res.geoData === "function") {
+      const geo = await res.geoData(ns, name);
+      if (geo && geo.found) {
+        const built = buildGeoModel(geo, name, ns, res, itemGui);
+        if (built && built.quads.length) {
+          const url = await renderQuads(built.quads, built.model, res);
+          if (url) return url;
+        }
+      }
+    }
+
+    if (!model) return null;
+    return renderQuads(buildStandardQuads(model), model, res);
   }
 
   /**

@@ -651,7 +651,7 @@
     // 1. 优先本地整合包纹理
     if (resKey && res.has(resKey)) {
       div.classList.add("loading");
-      res.blobUrl(resKey).then((url) => {
+      (typeof res.displayUrl === "function" ? res.displayUrl(resKey) : res.blobUrl(resKey)).then((url) => {
         if (!url || !div.isConnected) return;
         div.classList.remove("loading");
         paintImageTexture(div, url);
@@ -1770,7 +1770,7 @@
       }
       const candidate = candidates[cursor++];
       if (candidate.local) {
-        res.blobUrl(candidate.local).then((url) => {
+        (typeof res.displayUrl === "function" ? res.displayUrl(candidate.local) : res.blobUrl(candidate.local)).then((url) => {
           if (!url) { next(); return; }
           img.onerror = next;
           img.src = url;

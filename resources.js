@@ -10,16 +10,28 @@
   const index = new Map();      // key -> { kind: "file", file } | { kind: "zip", zipFile, method, compSize, localOffset }
   const byPath = new Map();     // 纹理路径（不含命名空间）-> key，用于纠正整合包里的命名空间笔误
   const models = new Map();    // "ns:item/xxx" -> 模型 json 的来源，用于查物品真正引用的贴图
+  const geos = new Map();      // "ns:xxx" -> GeckoLib geo.json 的来源（builtin/entity 物品的真实几何体）
+  const metas = new Map();     // 纹理 key -> 同名 .png.mcmeta 的来源（动画/长图信息）
+  const metaByPath = new Map();// mcmeta 纹理路径 -> key，用于命名空间笔误兜底
   const urlCache = new Map();   // key -> Promise<string|null>
   const modelCache = new Map(); // 模型 key -> Promise<textures>
+  const geoCache = new Map();   // geo key -> Promise<parsed geo>
+  const metaCache = new Map();  // 纹理 key -> Promise<mcmeta|null>
+  const displayCache = new Map();// 纹理 key -> Promise<首帧 dataURL | blobURL>
   const stats = { textures: 0, jars: 0, zips: 0, files: 0, packs: 0, skipped: 0 };
+
+  function putMeta(ns, texturePath, entry) {
+    const k = key(ns, texturePath);
+    metas.set(k, entry);
+    metaByPath.set(k.slice(k.indexOf(":") + 1), k);
+  }
 
   function key(ns, texturePath) {
     const path = String(texturePath)
       .toLowerCase()
       .replace(/^\/+/, "")
       .replace(/^textures\//, "")
-      .replace(/\.png$/, "");
+      .replace(/\.(png|gif)$/i, "");
     return `${String(ns).toLowerCase()}:${path}`;
   }
 
@@ -34,7 +46,7 @@
       ns = text.slice(0, colon);
       text = text.slice(colon + 1);
     }
-    text = text.replace(/^textures\//i, "").replace(/\.png$/i, "").replace(/^\/+/, "");
+    text = text.replace(/^textures\//i, "").replace(/\.(png|gif)$/i, "").replace(/^\/+/, "");
     if (!text) return null;
     return { ns: ns.toLowerCase(), path: text };
   }
@@ -93,12 +105,19 @@
       const localOffset = cd.getUint32(p + 42, true);
       const name = decoder.decode(new Uint8Array(cdBuf, p + 46, nameLen));
 
-      if (name.endsWith(".png")) {
-        const match = name.match(/assets\/([^/]+)\/textures\/(.+)\.png$/i);
+      if (name.endsWith(".png") || name.endsWith(".gif")) {
+        const match = name.match(/assets\/([^/]+)\/textures\/(.+)\.(png|gif)$/i);
         if (match) {
-          put(match[1], match[2], { kind: "zip", zipFile, method, compSize, localOffset });
+          const mime = match[3].toLowerCase() === "gif" ? "image/gif" : "image/png";
+          put(match[1], match[2], { kind: "zip", zipFile, method, compSize, localOffset, mime });
           added++;
         }
+      } else if (name.endsWith(".mcmeta")) {
+        const match = name.match(/assets\/([^/]+)\/textures\/(.+)\.png\.mcmeta$/i);
+        if (match) putMeta(match[1], match[2], { kind: "zip", zipFile, method, compSize, localOffset });
+      } else if (name.endsWith(".geo.json")) {
+        const match = name.match(/assets\/([^/]+)\/geo\/(.+)\.geo\.json$/i);
+        if (match) geos.set(key(match[1], match[2]), { kind: "zip", zipFile, method, compSize, localOffset });
       } else if (name.endsWith(".json")) {
         const match = name.match(/assets\/([^/]+)\/models\/(.+)\.json$/i);
         if (match) models.set(key(match[1], match[2]), { kind: "zip", zipFile, method, compSize, localOffset });
@@ -118,11 +137,11 @@
     const start = entry.localOffset + 30 + nameLen + extraLen;
     const raw = await entry.zipFile.slice(start, start + entry.compSize).arrayBuffer();
 
-    if (entry.method === 0) return new Blob([raw], { type: "image/png" });
+    if (entry.method === 0) return new Blob([raw], { type: entry.mime || "image/png" });
     if (typeof DecompressionStream === "undefined") return null;
     const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
     const out = await new Response(stream).arrayBuffer();
-    return new Blob([out], { type: "image/png" });
+    return new Blob([out], { type: entry.mime || "image/png" });
   }
 
   async function readText(entry) {
@@ -170,7 +189,7 @@
         }
       }
 
-      return {
+      const result = {
         found: true,
         builtin: inherited.builtin || "",
         textures: { ...(inherited.textures || {}), ...(json.textures || {}) },
@@ -178,8 +197,65 @@
         display,
         textureSize: Array.isArray(json.texture_size) ? json.texture_size : inherited.textureSize,
       };
+
+      // 仅含 overrides 的物品模型（如 refinedstorage:white_creative_controller 按能量状态切换模型）
+      // 自身没有 parent/elements/textures，跟随首个 override 指向的模型来渲染与取贴图。
+      if (!result.elements && !result.builtin && Array.isArray(json.overrides) && json.overrides.length) {
+        for (const ov of json.overrides) {
+          const modelRef = ov && typeof ov.model === "string" ? ov.model : "";
+          if (!modelRef) continue;
+          const c = modelRef.indexOf(":");
+          const ovNs = c >= 0 ? modelRef.slice(0, c) : ns;
+          const ovPath = c >= 0 ? modelRef.slice(c + 1) : modelRef;
+          const followed = await modelData(ovNs, ovPath, depth + 1);
+          if (followed && (followed.elements || followed.builtin || Object.keys(followed.textures).length)) {
+            return followed;
+          }
+        }
+      }
+      return result;
     })();
     modelCache.set(cacheKey, task);
+    return task;
+  }
+
+  // ------------------------------------------------------------------ GeckoLib geo 模型
+  // builtin/entity 物品的真实几何体在 assets/<ns>/geo/<name>.geo.json（Bedrock 格式）。
+  // 找不到同名文件时，退回命名空间内任意路径以 name 结尾的 geo（如 geo/armor/boots.geo.json）。
+  function geoData(ns, name) {
+    const cacheKey = `geo:${key(ns, name)}`;
+    const cached = geoCache.get(cacheKey);
+    if (cached) return cached;
+    const task = (async () => {
+      let entry = geos.get(key(ns, name));
+      if (!entry) {
+        const prefix = `${String(ns).toLowerCase()}:`;
+        for (const [k, e] of geos) {
+          if (!k.startsWith(prefix)) continue;
+          const p = k.slice(prefix.length);
+          if (p === name || p.endsWith(`/${name}`)) { entry = e; break; }
+        }
+      }
+      if (!entry) return null;
+      let json;
+      try {
+        json = JSON.parse(await readText(entry));
+      } catch (error) {
+        return null;
+      }
+      const geom = Array.isArray(json && json["minecraft:geometry"])
+        ? json["minecraft:geometry"][0]
+        : (json && Array.isArray(json.bones) ? json : null);
+      if (!geom) return null;
+      const desc = geom.description || {};
+      return {
+        found: true,
+        textureWidth: desc.texture_width || 16,
+        textureHeight: desc.texture_height || 16,
+        bones: Array.isArray(geom.bones) ? geom.bones : [],
+      };
+    })();
+    geoCache.set(cacheKey, task);
     return task;
   }
 
@@ -250,15 +326,30 @@
         const found = [];
         await walkFiles(textures, "", ".png", found);
         for (const item of found) {
-          put(ns, item.path, { kind: "file", file: item.handle });
+          put(ns, item.path, { kind: "file", file: item.handle, mime: "image/png" });
           added++;
         }
+        const gifFound = [];
+        await walkFiles(textures, "", ".gif", gifFound);
+        for (const item of gifFound) {
+          put(ns, item.path, { kind: "file", file: item.handle, mime: "image/gif" });
+          added++;
+        }
+        const metaFound = [];
+        await walkFiles(textures, "", ".mcmeta", metaFound);
+        for (const item of metaFound) putMeta(ns, item.path, { kind: "file", file: item.handle });
       }
       const modelDir = await dirOrNull(child, "models");
       if (modelDir) {
         const found = [];
         await walkFiles(modelDir, "", ".json", found);
         for (const item of found) models.set(key(ns, item.path), { kind: "file", file: item.handle });
+      }
+      const geoDir = await dirOrNull(child, "geo");
+      if (geoDir) {
+        const found = [];
+        await walkFiles(geoDir, "", ".geo.json", found);
+        for (const item of found) geos.set(key(ns, item.path), { kind: "file", file: item.handle });
       }
     }
     stats.files += added;
@@ -288,8 +379,14 @@
     index.clear();
     byPath.clear();
     models.clear();
+    geos.clear();
+    metas.clear();
+    metaByPath.clear();
     urlCache.clear();
     modelCache.clear();
+    geoCache.clear();
+    metaCache.clear();
+    displayCache.clear();
     stats.textures = 0; stats.jars = 0; stats.zips = 0; stats.files = 0; stats.packs = 0; stats.skipped = 0;
 
     // 0. 版本目录根下的 client.jar：提供 minecraft 原版方块/物品的纹理与模型
@@ -416,5 +513,69 @@
     return task;
   }
 
-  root.MCResources = { index, stats, key, parseRef, has, resolveKey, scanRoot, blobUrl, itemTexture, modelData };
+  // 读取纹理的 .mcmeta（带缓存），用于判断是否为动画/竖排精灵图
+  function textureMeta(k) {
+    if (!k) return Promise.resolve(null);
+    if (metaCache.has(k)) return metaCache.get(k);
+    const task = (async () => {
+      let entry = metas.get(k);
+      if (!entry) {
+        const colon = k.indexOf(":");
+        const path = colon >= 0 ? k.slice(colon + 1) : k;
+        const realKey = metaByPath.get(path);
+        if (realKey) entry = metas.get(realKey);
+      }
+      if (!entry) return null;
+      try {
+        return JSON.parse(await readText(entry));
+      } catch (error) {
+        return null;
+      }
+    })();
+    metaCache.set(k, task);
+    return task;
+  }
+
+  // 取"可直接显示"的纹理 URL：
+  // 普通纹理 = 原始 blobURL；动画纹理（带 mcmeta animation 的竖排精灵图）= 裁出首帧的 dataURL。
+  // Minecraft 运行时只取当前帧，模型 UV 也是按首帧正方形写的，所以裁首帧后 UV 仍然正确。
+  function displayUrl(k) {
+    if (!k) return Promise.resolve(null);
+    if (displayCache.has(k)) return displayCache.get(k);
+    const task = (async () => {
+      const url = await blobUrl(k);
+      if (!url) return null;
+      const meta = await textureMeta(k);
+      if (!meta || !meta.animation) return url;
+      if (typeof document === "undefined" || typeof Image === "undefined") return url;
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const im = new Image();
+          im.onload = () => resolve(im);
+          im.onerror = () => reject(new Error("img load"));
+          im.src = url;
+        });
+        const w = img.naturalWidth || img.width || 0;
+        const h = img.naturalHeight || img.height || 0;
+        const anim = meta.animation || {};
+        const fw = anim.width || w;   // 未声明时每帧为正方形（边长=图宽）
+        const fh = anim.height || w;
+        if (!w || h <= fh) return url; // 单帧或非竖排，直接用原图
+        const canvas = document.createElement("canvas");
+        canvas.width = fw;
+        canvas.height = fh;
+        const cx = canvas.getContext && canvas.getContext("2d");
+        if (!cx) return url;
+        cx.imageSmoothingEnabled = false;
+        cx.drawImage(img, 0, 0, fw, fh, 0, 0, fw, fh);
+        return canvas.toDataURL("image/png");
+      } catch (error) {
+        return url;
+      }
+    })();
+    displayCache.set(k, task);
+    return task;
+  }
+
+  root.MCResources = { index, stats, key, parseRef, has, resolveKey, scanRoot, indexZip, blobUrl, itemTexture, modelData, geoData, textureMeta, displayUrl };
 })(typeof window !== "undefined" ? window : globalThis);
