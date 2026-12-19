@@ -37,7 +37,8 @@
     showGrid: true,
     showRuler: false,
     collapsedGroups: new Set(),
-    rootHandle: null
+    rootHandle: null,      // quests 目录句柄，刷新时重读用
+    packHandle: null       // 整合包根目录句柄，完整刷新时重扫纹理用（直接选 quests 目录时为 null）
   };
 
   const el = {};
@@ -55,7 +56,7 @@
   /* ================= 初始化 ================= */
   function init() {
     [
-      "packTitle", "packSubtitle", "textureBadge", "openFolderBtn", "openPackBtn", "fileInput", "sampleBtn", "saveCurrentBtn",
+      "packTitle", "packSubtitle", "textureBadge", "openFolderBtn", "openPackBtn", "refreshBtn", "fileInput", "sampleBtn", "saveCurrentBtn",
       "assetHint", "assetHintBtn",
       "saveAllBtn", "downloadCurrentBtn", "chapterCount", "chapterSearch", "chapterList", "stats",
       "chapterTitle", "chapterSub", "fitBtn", "zoomOutBtn", "zoomLabel", "zoomInBtn",
@@ -112,6 +113,7 @@
     });
     el.openFolderBtn.addEventListener("click", openFolder);
     el.openPackBtn.addEventListener("click", openPack);
+    el.refreshBtn.addEventListener("click", (event) => refresh(event.shiftKey));
     el.assetHintBtn.addEventListener("click", openPack);
     el.fileInput.addEventListener("change", importFiles);
     el.sampleBtn.addEventListener("click", loadSample);
@@ -213,6 +215,7 @@
         items.push({ path: rel, text: await r.text(), handle: null });
       }
       state.rootHandle = null;
+      state.packHandle = null;
       await loadFiles(items);
       setStatus("已从 URL 载入 " + items.length + " 个 SNBT 文件");
     } catch (error) {
@@ -249,6 +252,7 @@
       }
 
       state.rootHandle = quests;
+      state.packHandle = quests === handle ? null : handle;
       const files = [];
       await walkHandle(quests, "", files);
       await loadFiles(files);
@@ -282,6 +286,7 @@
     el.openPackBtn.disabled = true;
     el.openPackBtn.textContent = "索引中…";
     setStatus("正在索引整合包纹理…");
+    state.packHandle = handle;
 
     let result;
     try {
@@ -351,6 +356,7 @@
       handle: null
     })));
     state.rootHandle = null;
+    state.packHandle = null;
     await loadFiles(loaded);
     setStatus(`已导入 ${loaded.length} 个 SNBT 文件（无写入权限时保存会改为下载）`);
     event.target.value = "";
@@ -358,11 +364,13 @@
 
   function loadSample() {
     state.rootHandle = null;
+    state.packHandle = null;
     loadFiles(SAMPLE_FILES.map((item) => ({ path: item.path, text: item.text, handle: null })))
       .then(() => setStatus("已载入示例任务书，可直接在画布上拖动查看效果"));
   }
 
-  async function loadFiles(items) {
+  // options.keepView：刷新用，保留原章节 / 选中任务 / 缩放平移，不重新适配视图
+  async function loadFiles(items, options = {}) {
     state.files.clear();
     const errors = [];
     for (const item of items) {
@@ -382,9 +390,74 @@
     state.selectedQuestId = null;
     state.selectedQuestIds.clear();
     indexProject();
+
+    // 刷新后按 id 找回原章节和原选中任务；章节被删掉了就退回首章
+    let keptView = false;
+    if (options.keepView && options.chapterId) {
+      const again = state.chapters.find((chapter) => chapter.id === options.chapterId);
+      if (again) {
+        state.selectedChapter = again;
+        const nodes = [...(again.quests || []), ...(again.quest_links || [])];
+        if (options.questId && nodes.some((node) => node.id === options.questId)) {
+          state.selectedQuestId = options.questId;
+          state.selectedQuestIds.add(options.questId);
+        }
+        if (options.view) {
+          state.zoom = options.view.zoom;
+          state.panX = options.view.panX;
+          state.panY = options.view.panY;
+          keptView = true;
+        }
+      }
+    }
+
     renderAll();
-    fitChapter();
+    if (keptView) applyTransform();
+    else fitChapter();
     if (errors.length) setStatus(`解析失败 ${errors.length} 个文件，首个错误：${errors[0]}`, true);
+  }
+
+  // 重新从磁盘读取任务书：默认只重读 SNBT（保留纹理索引，很快）；
+  // full=true 时连纹理一起重新索引，用于改了模组 / 资源包或想修图标的情况。
+  async function refresh(full = false) {
+    const quests = state.rootHandle;
+    if (!quests) {
+      setStatus("当前内容来自 URL / 导入文件 / 示例，无法刷新，请重新打开整合包", true);
+      return;
+    }
+    const dirty = [...state.files.values()].filter((file) => file.dirty);
+    if (dirty.length && !confirm(`有 ${dirty.length} 个文件还没保存，刷新会丢弃这些修改，继续？`)) return;
+
+    const options = {
+      keepView: true,
+      chapterId: state.selectedChapter?.id,
+      questId: state.selectedQuestId,
+      view: { zoom: state.zoom, panX: state.panX, panY: state.panY }
+    };
+    const label = el.refreshBtn.textContent;
+    el.refreshBtn.disabled = true;
+    el.refreshBtn.textContent = "刷新中…";
+    try {
+      if (full && state.packHandle) {
+        setStatus("正在重新索引整合包纹理…");
+        const result = await window.MCResources.scanRoot(state.packHandle, (progress) => {
+          setStatus(`正在索引纹理 ${progress.done}/${progress.total} …`);
+        });
+        failedIcons.clear();
+        window.MCModel3D?.reset();
+        if (result.questsHandle) state.rootHandle = result.questsHandle;
+        await loadModLanguages();
+      }
+      const files = [];
+      await walkHandle(state.rootHandle, "", files);
+      await loadFiles(files, options);
+      setStatus(full ? `已重新索引并刷新 ${files.length} 个文件` : `已刷新 ${files.length} 个文件`);
+    } catch (error) {
+      setStatus(`刷新失败：${error.message}`, true);
+    } finally {
+      el.refreshBtn.disabled = false;
+      el.refreshBtn.textContent = label;
+    }
   }
 
   function normalizePath(path) {
@@ -1370,6 +1443,13 @@
     }
     const ctrl = event.ctrlKey || event.metaKey;
     const k = event.key.toLowerCase();
+
+    // F5：重新读盘（Shift+F5 = 连纹理一起重扫），避免浏览器刷新丢掉目录授权
+    if (event.key === "F5") {
+      event.preventDefault();
+      refresh(event.shiftKey);
+      return;
+    }
 
     if (ctrl && k === "a") {
       event.preventDefault(); selectAllInChapter(); return;
