@@ -47,6 +47,7 @@
   const iconRotators = new Map(); // 任务 id -> 多条件图标轮播记录
   let iconRotateTimer = null;
   let langTable = null;         // 物品中文名
+  let itemTagTable = null;      // 物品标签表（ns:tag -> 物品 id 数组），用于展开 Item Filters 过滤器
   let tooltipTimer = 0;
   let coordInputs = null;       // 属性面板里的 X / Y 输入框
   let shapeRootEl = null;       // 任务形状所在 <g>
@@ -190,6 +191,22 @@
     } catch (error) { /* 语言文件不可用时保持原样 */ }
   }
 
+  // 物品标签表供 Item Filters 的 Tag Filter（如 itemfilters:tag -> rad3:coin_quest）展开成匹配物品
+  async function loadItemTags() {
+    const res = window.MCResources;
+    if (!res || typeof res.readItemTags !== "function") {
+      itemTagTable = null;
+      return;
+    }
+    try {
+      const table = await res.readItemTags();
+      itemTagTable = table && typeof table === "object" ? table : null;
+      refreshLocalizedText();
+    } catch (error) {
+      itemTagTable = null;
+    }
+  }
+
   function refreshLocalizedText() {
     if (!state.chapters.length) return;
     renderChapterList();
@@ -316,6 +333,7 @@
 
     // 合并模组自带的语言文件：原版表来自 CDN，模组物品名只能从各自 jar 里取
     await loadModLanguages();
+    await loadItemTags();
 
     if (questsHandle) {
       state.rootHandle = questsHandle;
@@ -447,6 +465,9 @@
         window.MCModel3D?.reset();
         if (result.questsHandle) state.rootHandle = result.questsHandle;
         await loadModLanguages();
+        await loadItemTags();
+      } else if (!itemTagTable) {
+        await loadItemTags();
       }
       const files = [];
       await walkHandle(state.rootHandle, "", files);
@@ -847,7 +868,7 @@
     iconWrap.style.width = `${diameter}px`;
     iconWrap.style.height = `${diameter}px`;
     const rawIcon = isLink
-      ? normalizeItemId(quest.icon) || (target ? questIconId(target.quest) : "")
+      ? resolveItemIds(quest.icon)[0] || (target ? questIconId(target.quest) : "")
       : questIconId(quest);
     const iconPx = Math.max(14, Math.round(diameter * CFG.ICON_SCALE));
     iconWrap.dataset.icon = rawIcon;
@@ -1852,7 +1873,7 @@
     const iconLabel = document.createElement("label");
     iconLabel.textContent = "章节图标（物品 ID）";
     iconRow.appendChild(iconLabel);
-    iconRow.appendChild(iconEditor(normalizeItemId(chapter.icon), 30, (id) => setValue(chapter, "icon", id)));
+    iconRow.appendChild(iconEditor(normalizeItemId(chapter.icon), 30, (id) => setValue(chapter, "icon", id), resolveItemIds(chapter.icon)[0]));
     body.appendChild(iconRow);
 
     const groupOptions = [["", "（未分组）"]].concat(
@@ -1893,7 +1914,7 @@
     iconField.className = "field";
     const iconLabel = document.createElement("label");
     iconLabel.textContent = "图标（物品 ID，留空则用首个任务物品）";
-    iconField.append(iconLabel, iconEditor(normalizeItemId(quest.icon), 30, (id) => setValue(quest, "icon", id)));
+    iconField.append(iconLabel, iconEditor(normalizeItemId(quest.icon), 30, (id) => setValue(quest, "icon", id), resolveItemIds(quest.icon)[0]));
     body.appendChild(iconField);
 
     const posRow = document.createElement("div");
@@ -2061,7 +2082,8 @@
     return wrap;
   }
 
-  function iconEditor(currentId, px, onCommit) {
+  // previewId 可选：用于 custom_icon 等输入框里是物品 id、预览要显示解析后的纹理
+  function iconEditor(currentId, px, onCommit, previewId) {
     const wrap = document.createElement("div");
     wrap.className = "iconRow";
     const preview = document.createElement("div");
@@ -2070,7 +2092,7 @@
       preview.textContent = "";
       preview.appendChild(createIconInner(id, px - 4));
     };
-    paint(currentId);
+    paint(previewId || currentId);
     const input = textInput(currentId, (v) => {
       const id = v.trim();
       paint(id);
@@ -2369,6 +2391,7 @@
       const img = document.createElement("img");
       img.style.cssText = "width:100%;height:100%;object-fit:contain;image-rendering:pixelated;";
       img.src = url;
+      box.dataset.icon3d = "1";
       box.replaceChildren(img);
     }).catch(() => {});
   }
@@ -2400,6 +2423,8 @@
     const giveUp = () => {
       failedIcons.add(raw);
       img.remove();
+      // 3D 图标已先渲染完成时，不能再用首字母占位叠上去（否则会同时显示模型和 "DR" 之类字样）
+      if (box.dataset.icon3d === "1") return;
       if (!box.querySelector(".iconFallback, .iconMissing")) {
         box.appendChild(fallbackIcon(raw, px));
       }
@@ -2470,7 +2495,7 @@
   }
 
   function chapterIconId(chapter) {
-    const icon = normalizeItemId(chapter.icon);
+    const icon = resolveItemIds(chapter.icon)[0] || normalizeItemId(chapter.icon);
     if (icon) return icon;
     const task = (chapter.quests || []).find((quest) => questIconId(quest));
     return task ? questIconId(task) : "";
@@ -2498,12 +2523,80 @@
     return String(task?.type || "").toLowerCase().replace(/^ftbquests:/, "");
   }
 
+  /* -------- Item Filters 过滤器展开（Tag Filter / OR Filter 等） -------- */
+  // 任务物品可能是带 NBT 的 Item Filters 过滤器物品（itemfilters:tag / itemfilters:or），
+  // 返回它过滤出的真实物品 id 列表；不是过滤器或标签尚未索引时返回空数组。
+  function filterItemIds(value, depth = 0) {
+    if (!value || typeof value !== "object" || depth > 8) return [];
+    const rawId = String(value.id || "");
+    if (!rawId.startsWith("itemfilters:")) return [];
+    const kind = rawId.slice("itemfilters:".length);
+    const nbt = value.tag && typeof value.tag === "object" ? value.tag : null;
+    if (!nbt) return [];
+    const out = [];
+    const push = (id) => {
+      const text = String(id || "").trim();
+      if (text && !text.startsWith("itemfilters:") && !out.includes(text)) out.push(text);
+    };
+    if (kind === "tag") {
+      if (!itemTagTable) return [];
+      const tag = String(nbt.value ?? "").trim().replace(/^#/, "").toLowerCase();
+      const list = tag ? itemTagTable[tag] : null;
+      return Array.isArray(list) ? list.slice() : [];
+    }
+    if (kind === "or" || kind === "and") {
+      const children = Array.isArray(nbt.items) ? nbt.items
+        : Array.isArray(nbt.filters) ? nbt.filters
+          : Array.isArray(nbt.children) ? nbt.children : [];
+      for (const child of children) {
+        if (typeof child === "string") {
+          push(child);
+        } else {
+          const nested = filterItemIds(child, depth + 1);
+          if (nested.length) for (const id of nested) push(id);
+          else push(normalizeItemId(child));
+        }
+        // AND 需要同时满足所有条件，无法列成全部匹配物品，只取第一个子项的结果
+        if (kind === "and") break;
+      }
+      return out;
+    }
+    return [];
+  }
+
+  // FTB Quests 的自定义图标（ftbquests:custom_icon）通过 NBT Icon 字段指定任意贴图路径：
+  // 可能是 "kubejs:item/alchemy" 这种省略 textures/ 与 .png 的写法，也可能是
+  // "minecraft:textures/block/prismarine.png" 全路径。统一转成纹理 key（ns:item/alchemy）。
+  function customIconId(value) {
+    if (!value || typeof value !== "object") return "";
+    if (String(value.id || "") !== "ftbquests:custom_icon") return "";
+    const nbt = value.tag && typeof value.tag === "object" ? value.tag : null;
+    const raw = nbt ? String(nbt.Icon ?? nbt.icon ?? "").trim() : "";
+    if (!raw) return "";
+    const colon = raw.indexOf(":");
+    const ns = colon > 0 ? raw.slice(0, colon).toLowerCase() : "minecraft";
+    let path = (colon > 0 ? raw.slice(colon + 1) : raw).replace(/\\/g, "/").replace(/^\/+/, "");
+    if (path.startsWith("textures/")) path = path.slice("textures/".length);
+    if (path.toLowerCase().endsWith(".png")) path = path.slice(0, -4);
+    return path ? `${ns}:${path}` : "";
+  }
+
+  // 物品条目最终用于显示 / 轮播的物品 id 列表：过滤器 / 自定义图标展开后可能有多个；普通物品就是自身
+  function resolveItemIds(value) {
+    const custom = customIconId(value);
+    if (custom) return [custom];
+    const filtered = filterItemIds(value);
+    if (filtered.length) return filtered;
+    const raw = normalizeItemId(value);
+    return raw ? [raw] : [];
+  }
+
   function questIconId(quest) {
-    const icon = normalizeItemId(quest.icon);
-    if (icon) return icon;
+    const iconIds = resolveItemIds(quest.icon);
+    if (iconIds.length) return iconIds[0];
     const tasks = quest.tasks || [];
     const withItem = tasks.find((entry) => normalizeItemId(entry.item));
-    if (withItem) return normalizeItemId(withItem.item);
+    if (withItem) return resolveItemIds(withItem.item)[0] || normalizeItemId(withItem.item);
     for (const task of tasks) {
       const def = TASK_DEFAULT_ICONS[taskShortType(task)] || typeIconRef(task.type);
       if (def) return def;
@@ -2514,14 +2607,16 @@
   // 任务节点要显示的图标列表：显式 icon 优先且不轮播；
   // 否则按 FTB 的行为收集所有条件物品，多个时在节点上轮流显示。
   function questIconIds(quest) {
-    const own = normalizeItemId(quest.icon);
-    if (own) return [own];
+    const own = resolveItemIds(quest.icon);
+    if (own.length) return [own[0]];
     const ids = [];
     const push = (value) => {
       const id = normalizeItemId(value);
       if (id && !ids.includes(id)) ids.push(id);
     };
-    for (const task of quest.tasks || []) push(task.item || task.icon);
+    for (const task of quest.tasks || []) {
+      for (const itemId of resolveItemIds(task.item || task.icon)) push(itemId);
+    }
     if (!ids.length) {
       for (const task of quest.tasks || []) {
         const def = TASK_DEFAULT_ICONS[taskShortType(task)] || typeIconRef(task.type);
@@ -2563,8 +2658,8 @@
   }
 
   function entryIconId(entry) {
-    const id = normalizeItemId(entry?.item) || normalizeItemId(entry?.icon);
-    if (id) return id;
+    const ids = resolveItemIds(entry?.item || entry?.icon);
+    if (ids.length) return ids[0];
     return TASK_DEFAULT_ICONS[taskShortType(entry)] || typeIconRef(entry?.type) || "";
   }
 
@@ -2622,13 +2717,23 @@
   }
 
   /* ================= 任务 / 奖励文本 ================= */
+  // 物品条目的显示文本：Item Filters 过滤器会展开为匹配的物品名
+  function itemEntryLabel(value, fallbackId, count) {
+    const ids = resolveItemIds(value);
+    if (ids.length > 1) {
+      const names = ids.map((id) => itemName(id));
+      return names.length <= 4 ? names.join("、") : `${names.slice(0, 3).join("、")} 等 ${names.length} 种`;
+    }
+    return `${itemName(ids[0] || fallbackId)}${count > 1 ? ` ×${count}` : ""}`;
+  }
+
   function taskText(task) {
     const type = String(task?.type || "");
     const item = entryIconId(task);
     const count = SNBT.asNumber(task?.count ?? task?.item?.count, 0);
     switch (type) {
       case "item":
-        return `收集 ${itemName(item)}${count > 1 ? ` ×${count}` : ""}`;
+        return `收集 ${itemEntryLabel(task?.item || task?.icon, item, count)}`;
       case "checkmark":
         return "勾选确认";
       case "advancement":
@@ -2670,7 +2775,7 @@
     const count = SNBT.asNumber(reward?.count ?? reward?.item?.count, 0);
     switch (type) {
       case "item":
-        return `${itemName(item)}${count > 1 ? ` ×${count}` : ""}`;
+        return itemEntryLabel(reward?.item || reward?.icon, item, count);
       case "xp": {
         const amount = SNBT.asNumber(reward.xp ?? reward.amount ?? reward.count, 0);
         return reward.levels ? `${amount} 级经验` : `${amount} 点经验`;

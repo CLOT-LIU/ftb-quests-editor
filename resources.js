@@ -11,8 +11,12 @@
   const byPath = new Map();     // 纹理路径（不含命名空间）-> key，用于纠正整合包里的命名空间笔误
   const models = new Map();    // "ns:item/xxx" -> 模型 json 的来源，用于查物品真正引用的贴图
   const geos = new Map();      // "ns:xxx" -> GeckoLib geo.json 的来源（builtin/entity 物品的真实几何体）
+  const objs = new Map();      // "ns:models/block/xxx" -> Forge OBJ 模型的文本来源（loader: forge:obj）
   const metas = new Map();     // 纹理 key -> 同名 .png.mcmeta 的来源（动画/长图信息）
   const langs = new Map();     // "ns:zh_cn" -> 语言文件来源数组（多个 mod 可能各有同名 ns 的 lang）
+  const itemTags = new Map();  // "ns:path" -> 物品标签 json 来源数组（jar 与 kubejs/data）
+  const tagScriptFiles = [];   // kubejs/server_scripts 下的 js 来源，解析其中的标签增删
+  let tagTablePromise = null;  // readItemTags() 的缓存
   const metaByPath = new Map();// mcmeta 纹理路径 -> key，用于命名空间笔误兜底
   const urlCache = new Map();   // key -> Promise<string|null>
   const modelCache = new Map(); // 模型 key -> Promise<textures>
@@ -25,6 +29,13 @@
     const k = key(ns, texturePath);
     metas.set(k, entry);
     metaByPath.set(k.slice(k.indexOf(":") + 1), k);
+  }
+
+  function pushItemTag(ns, path, entry) {
+    const k = `${String(ns).toLowerCase()}:${String(path).toLowerCase()}`;
+    const list = itemTags.get(k);
+    if (list) list.push(entry);
+    else itemTags.set(k, [entry]);
   }
 
   function pushLang(k, entry) {
@@ -125,14 +136,22 @@
       } else if (name.endsWith(".geo.json")) {
         const match = name.match(/assets\/([^/]+)\/geo\/(.+)\.geo\.json$/i);
         if (match) geos.set(key(match[1], match[2]), { kind: "zip", zipFile, method, compSize, localOffset });
+      } else if (name.endsWith(".obj")) {
+        const match = name.match(/^assets\/([^/]+)\/(models\/.+)\.obj$/i);
+        if (match) objs.set(key(match[1], match[2]), { kind: "zip", zipFile, method, compSize, localOffset, mime: "text/plain" });
       } else if (name.endsWith(".json")) {
         const langMatch = name.match(/assets\/([^/]+)\/lang\/([a-z]{2}(?:_[a-z]{2,})?)\.json$/i);
         if (langMatch) {
           pushLang(`${langMatch[1].toLowerCase()}:${langMatch[2].toLowerCase()}`,
             { kind: "zip", zipFile, method, compSize, localOffset });
         } else {
-          const match = name.match(/assets\/([^/]+)\/models\/(.+)\.json$/i);
-          if (match) models.set(key(match[1], match[2]), { kind: "zip", zipFile, method, compSize, localOffset });
+          const tagMatch = name.match(/^data\/([^/]+)\/tags\/items\/(.+)\.json$/i);
+          if (tagMatch) {
+            pushItemTag(tagMatch[1], tagMatch[2], { kind: "zip", zipFile, method, compSize, localOffset });
+          } else {
+            const match = name.match(/assets\/([^/]+)\/models\/(.+)\.json$/i);
+            if (match) models.set(key(match[1], match[2]), { kind: "zip", zipFile, method, compSize, localOffset });
+          }
         }
       }
       p += 46 + nameLen + extraLen + commentLen;
@@ -173,7 +192,7 @@
     const cached = modelCache.get(cacheKey);
     if (cached) return cached;
     const task = (async () => {
-      const empty = { found: false, builtin: key(ns, modelPath), textures: {}, elements: undefined, display: {}, textureSize: null };
+      const empty = { found: false, builtin: key(ns, modelPath), textures: {}, elements: undefined, display: {}, textureSize: null, layers: [] };
       if (depth > 8) return empty;
       const entry = models.get(key(ns, modelPath));
       if (!entry) return empty;
@@ -187,10 +206,11 @@
       if (!json || typeof json !== "object") return empty;
 
       const parent = typeof json.parent === "string" ? json.parent : "";
-      let inherited = { textures: {}, elements: undefined, display: {}, textureSize: null, builtin: "" };
+      let inherited = { textures: {}, elements: undefined, display: {}, textureSize: null, builtin: "", loader: "", clipsTexture: "", objModel: "", flipV: false, modelTransform: null, layers: [] };
       if (parent) {
         const colon = parent.indexOf(":");
-        const parentNs = colon >= 0 ? parent.slice(0, colon) : ns;
+        // 按 Minecraft 规则：parent 不带命名空间时默认是 minecraft（如 "block/cube_all"）
+        const parentNs = colon >= 0 ? parent.slice(0, colon) : "minecraft";
         const parentPath = colon >= 0 ? parent.slice(colon + 1) : parent;
         inherited = await modelData(parentNs, parentPath, depth + 1);
       }
@@ -209,9 +229,17 @@
         elements: Array.isArray(json.elements) ? json.elements : inherited.elements,
         display,
         textureSize: Array.isArray(json.texture_size) ? json.texture_size : inherited.textureSize,
-        // 自定义几何加载器（如 sophisticatedbackpacks:backpack）与其附加参数，供调用方特判
-        loader: typeof json.loader === "string" ? json.loader : "",
-        clipsTexture: typeof json.clipsTexture === "string" ? json.clipsTexture : "",
+        // 自定义几何加载器（如 sophisticatedbackpacks:backpack）与其附加参数，供调用方特判；
+        // 物品模型通常只写 parent 指向带 loader 的方块模型，所以 loader 要沿 parent 链继承。
+        loader: typeof json.loader === "string" ? json.loader : (inherited.loader || ""),
+        clipsTexture: typeof json.clipsTexture === "string" ? json.clipsTexture : (inherited.clipsTexture || ""),
+        // Forge OBJ 模型（loader: forge:obj）的 .obj 路径与参数，同样沿 parent 链继承
+        objModel: typeof json.model === "string" ? json.model : (inherited.objModel || ""),
+        flipV: typeof json.flip_v === "boolean" ? json.flip_v
+          : (typeof json["flip-v"] === "boolean" ? json["flip-v"] : (inherited.flipV || false)),
+        modelTransform: json.transform && typeof json.transform === "object" ? json.transform : (inherited.modelTransform || null),
+        // 原始 JSON 层（父在前、子在后），供自定义 loader（木桶 model_parts、forge:composite children 等）合并参数
+        layers: [...(inherited.layers || []), json],
       };
 
       // 仅含 overrides 的物品模型（如 refinedstorage:white_creative_controller 按能量状态切换模型）
@@ -221,7 +249,7 @@
           const modelRef = ov && typeof ov.model === "string" ? ov.model : "";
           if (!modelRef) continue;
           const c = modelRef.indexOf(":");
-          const ovNs = c >= 0 ? modelRef.slice(0, c) : ns;
+          const ovNs = c >= 0 ? modelRef.slice(0, c) : "minecraft";
           const ovPath = c >= 0 ? modelRef.slice(c + 1) : modelRef;
           const followed = await modelData(ovNs, ovPath, depth + 1);
           if (followed && (followed.elements || followed.builtin || Object.keys(followed.textures).length)) {
@@ -233,7 +261,7 @@
       const follow = async (ref) => {
         if (typeof ref !== "string" || !ref) return null;
         const c = ref.indexOf(":");
-        const fNs = c >= 0 ? ref.slice(0, c) : ns;
+        const fNs = c >= 0 ? ref.slice(0, c) : "minecraft";
         const fPath = c >= 0 ? ref.slice(c + 1) : ref;
         const sub = await modelData(fNs, fPath, depth + 1);
         return sub && sub.found ? sub : null;
@@ -319,9 +347,10 @@
     return task;
   }
 
-  // 按模型里的常见写法挑出整张物品贴图
+  // 按模型里的常见写法挑出整张物品贴图（忽略 particle——它只是粒子/占位纹理，
+  // 如 item/template_skull 只有 particle: soul_sand，不能拿来当物品外观）
   function pickTexture(textures) {
-    for (const name of ["layer0", "texture", "all", "particle"]) {
+    for (const name of ["layer0", "texture", "all"]) {
       const value = textures[name];
       if (typeof value === "string" && value && !value.startsWith("#")) return value;
     }
@@ -329,7 +358,9 @@
       const value = textures[name];
       if (typeof value === "string" && value && !value.startsWith("#")) return value;
     }
-    const values = Object.values(textures).filter((value) => typeof value === "string" && value && !value.startsWith("#"));
+    const values = Object.entries(textures)
+      .filter(([name, value]) => name !== "particle" && typeof value === "string" && value && !value.startsWith("#"))
+      .map(([, value]) => value);
     if (values.length === 1) return values[0];
     if (values.length > 1) {
       // 多纹理方块（如 crafting_table）没有单一贴图键名时，选最具代表性的一面
@@ -337,6 +368,58 @@
       return prefer("front") || prefer("top") || prefer("side") || prefer("end") || prefer("0") || values[0];
     }
     return "";
+  }
+
+  // 沿 #引用 链解析出最终贴图名（如 "#default" -> "bloodmagic:models/altar"）
+  function resolveTextureName(ref, textures, depth = 0) {
+    if (typeof ref !== "string" || !ref || depth > 8) return "";
+    if (!ref.startsWith("#")) return ref;
+    const next = textures && textures[ref.slice(1)];
+    return next ? resolveTextureName(next, textures, depth + 1) : "";
+  }
+
+  /**
+   * item/generated 的多图层物品（layer0 在下、layer1 在上……，如 l2hostility:cursed）
+   * 返回按层号排序的纹理 key 数组；单层/无 layer 返回空数组或单元素数组。
+   */
+  async function itemLayers(itemId) {
+    const colon = itemId.indexOf(":");
+    const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
+    const name = colon >= 0 ? itemId.slice(colon + 1) : itemId;
+    for (const dir of ["item", "block"]) {
+      const data = await modelData(ns, `${dir}/${name}`);
+      if (!data.found) continue;
+      const textures = data.textures || {};
+      const keys = Object.keys(textures)
+        .filter((k) => /^layer\d+$/i.test(k))
+        .sort((a, b) => parseInt(a.slice(5), 10) - parseInt(b.slice(5), 10));
+      const layers = [];
+      for (const k of keys) {
+        const nameRef = resolveTextureName(textures[k], textures);
+        const ref = parseRef(nameRef);
+        if (ref) layers.push(resolveKey(key(ref.ns, ref.path)));
+      }
+      if (layers.length) return layers;
+    }
+    return [];
+  }
+
+  // 读取 Forge OBJ 模型文本，ref 形如 "bloodmagic:models/block/blockaltar.obj"
+  async function readObj(ref) {
+    if (!ref) return "";
+    const text = String(ref);
+    const colon = text.indexOf(":");
+    const ns = (colon >= 0 ? text.slice(0, colon) : "minecraft").toLowerCase();
+    let path = colon >= 0 ? text.slice(colon + 1) : text;
+    path = path.replace(/^\/+/, "").replace(/\.obj$/i, "");
+    if (!path.startsWith("models/")) path = `models/${path}`;
+    const entry = objs.get(key(ns, path));
+    if (!entry) return "";
+    try {
+      return await readText(entry);
+    } catch (error) {
+      return "";
+    }
   }
 
   /**
@@ -404,6 +487,9 @@
         const found = [];
         await walkFiles(modelDir, "", ".json", found);
         for (const item of found) models.set(key(ns, item.path), { kind: "file", file: item.handle });
+        const objFound = [];
+        await walkFiles(modelDir, "", ".obj", objFound);
+        for (const item of objFound) objs.set(key(ns, `models/${item.path}`), { kind: "file", file: item.handle, mime: "text/plain" });
       }
       const geoDir = await dirOrNull(child, "geo");
       if (geoDir) {
@@ -423,6 +509,31 @@
     }
     stats.files += added;
     return added;
+  }
+
+  // 索引 kubejs/data/<ns>/tags/items/**/*.json 里的物品标签
+  async function scanDataDir(dataHandle) {
+    for await (const [ns, child] of dataHandle.entries()) {
+      if (child.kind !== "directory") continue;
+      const tagsDir = await dirOrNull(child, "tags");
+      const itemsDir = tagsDir ? await dirOrNull(tagsDir, "items") : null;
+      if (!itemsDir) continue;
+      const found = [];
+      await walkFiles(itemsDir, "", ".json", found);
+      for (const item of found) pushItemTag(ns, item.path, { kind: "file", file: item.handle });
+    }
+  }
+
+  // 收集 kubejs/server_scripts 下的脚本，供 readItemTags 解析标签增删（如 rad3:coin_quest）
+  async function collectTagScripts(scriptsHandle) {
+    async function walk(handle, prefix) {
+      for await (const [name, child] of handle.entries()) {
+        const path = prefix ? `${prefix}/${name}` : name;
+        if (child.kind === "directory") await walk(child, path);
+        else if (/\.js$/i.test(name)) tagScriptFiles.push({ kind: "file", file: child });
+      }
+    }
+    await walk(scriptsHandle, "");
   }
 
   // 读取 options.txt 中启用的资源包顺序；数组末尾 = 游戏内优先级最高（最后应用 = 覆盖前者）。
@@ -508,7 +619,11 @@
     byPath.clear();
     models.clear();
     geos.clear();
+    objs.clear();
     metas.clear();
+    itemTags.clear();
+    tagScriptFiles.length = 0;
+    tagTablePromise = null;
     metaByPath.clear();
     urlCache.clear();
     modelCache.clear();
@@ -547,6 +662,14 @@
       }, onProgress);
     }
 
+    // 资源包可能通过 OptiFine CEM（optifine/cem/head_dragon.jem 等）重排实体贴图布局，
+    // 例如 boss-refreshed 把 dragon.png 改成 1024x1024 的新布局；内置实体模型（龙首）
+    // 仍按原版布局取 UV，这里保留一份资源包生效前的原版贴图作为别名供其兜底。
+    for (const k of ["minecraft:entity/enderdragon/dragon"]) {
+      const baseEntry = index.get(k);
+      if (baseEntry) index.set(`${k}__vanilla`, baseEntry);
+    }
+
     // 2 & 3. 资源包：根 resourcepacks + paxi/openloader。
     //    收集 zip 与文件夹包，按 options.txt 的启用顺序串行写入（靠后 = 优先级高 = 覆盖前者），
     //    这样编辑器显示的纹理与游戏内实际启用的材质包一致。无 options.txt 时回退为全部加载。
@@ -568,10 +691,16 @@
       if (ordered.length) await applyPacks(ordered, onProgress);
     }
 
-    // 4. kubejs/assets（优先级最高，最后写入）
+    // 4. kubejs/assets（优先级最高，最后写入），以及 kubejs/data 的物品标签与 server_scripts 的标签事件
     const kubejs = await dirOrNull(rootHandle, "kubejs");
     const assetsDir = kubejs ? await dirOrNull(kubejs, "assets") : null;
     if (assetsDir) await scanAssetDir(assetsDir);
+    if (kubejs) {
+      const dataDir = await dirOrNull(kubejs, "data");
+      if (dataDir) await scanDataDir(dataDir);
+      const scriptsDir = await dirOrNull(kubejs, "server_scripts");
+      if (scriptsDir) await collectTagScripts(scriptsDir);
+    }
 
     // 5. 用户直接选了 assets 目录或某个资源包解压目录
     if (!assetsDir && !modsDir) {
@@ -847,6 +976,155 @@
     return task;
   }
 
+  // ------------------------------------------------------------------ 物品标签
+  // 解析 kubejs ServerEvents.tags('item', event => ...) 里的 event.get('tag').add('item') / .remove(...)
+  function appendTagScriptBody(body, defs) {
+    const ensure = (tag) => {
+      const k = String(tag).replace(/^#/, "").toLowerCase();
+      if (!k) return null;
+      let list = defs.get(k);
+      if (!list) { list = []; defs.set(k, list); }
+      return list;
+    };
+    const modify = (tag, op, item) => {
+      const list = ensure(tag);
+      const id = String(item || "").trim();
+      if (!list || !id) return;
+      if (op === "add") {
+        if (!list.includes(id)) list.push(id);
+      } else {
+        const index = list.indexOf(id);
+        if (index >= 0) list.splice(index, 1);
+      }
+    };
+    let match;
+    const chainRe = /event\.get\(\s*['"]([^'"]+)['"]\s*\)/g;
+    while ((match = chainRe.exec(body))) {
+      const tag = match[1];
+      const from = match.index + match[0].length;
+      const nextEvent = body.indexOf("event.", from);
+      const segment = body.slice(from, nextEvent >= 0 ? nextEvent : body.length);
+      const opRe = /\.(add|remove)\(\s*['"]([^'"]+)['"]\s*\)/g;
+      let op;
+      while ((op = opRe.exec(segment))) modify(tag, op[1], op[2]);
+    }
+    const directRe = /event\.(add|remove)\(\s*['"]([^'"]+)['"]\s*,\s*(\[[^\]]*\]|['"][^'"]+['"])\s*\)/g;
+    while ((match = directRe.exec(body))) {
+      const op = match[1];
+      const tag = match[2];
+      const raw = match[3];
+      if (raw.startsWith("[")) {
+        const itemRe = /['"]([^'"]+)['"]/g;
+        let item;
+        while ((item = itemRe.exec(raw))) modify(tag, op, item[1]);
+      } else {
+        modify(tag, op, raw.slice(1, -1));
+      }
+    }
+  }
+
+  function applyTagScript(text, defs) {
+    // 去掉行注释与块注释，避免把注释里的示例 event.get(...) 当成有效调用
+    const cleaned = text
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .split(/\r?\n/)
+      .map((line) => line.replace(/(^|[^:])\/\/.*$/, "$1"))
+      .join("\n");
+    const marks = [];
+    const blockRe = /ServerEvents\.[A-Za-z]+\(/g;
+    let match;
+    while ((match = blockRe.exec(cleaned))) {
+      const isItem = /^ServerEvents\.tags\(\s*['"]item['"]/.test(cleaned.slice(match.index, match.index + 80));
+      marks.push({ start: match.index, isItem });
+    }
+    const bodies = [];
+    for (let i = 0; i < marks.length; i++) {
+      if (!marks[i].isItem) continue;
+      const end = i + 1 < marks.length ? marks[i + 1].start : cleaned.length;
+      bodies.push(cleaned.slice(marks[i].start, end));
+      appendTagScriptBody(cleaned.slice(marks[i].start, end), defs);
+    }
+    // event.removeAllTagsFrom('item')：把该物品从所有标签中移除
+    const removed = [];
+    const remRe = /event\.removeAllTagsFrom\(\s*['"]([^'"]+)['"]\s*\)/g;
+    const itemText = bodies.join("\n");
+    while ((match = remRe.exec(itemText))) removed.push(match[1].trim());
+    if (removed.length) {
+      for (const list of defs.values()) {
+        for (const id of removed) {
+          const index = list.indexOf(id);
+          if (index >= 0) list.splice(index, 1);
+        }
+      }
+    }
+  }
+
+  // 汇总 jar / kubejs 数据包里的 data/<ns>/tags/items 以及 kubejs server_scripts 的增删，
+  // 返回 { "ns:tag": [物品id, ...] }，嵌套的 #标签 引用会递归展开。
+  async function readItemTags() {
+    if (tagTablePromise) return tagTablePromise;
+    tagTablePromise = (async () => {
+      const defs = new Map();
+      for (const [tag, entries] of itemTags) {
+        const list = [];
+        for (const entry of entries) {
+          let json;
+          try {
+            json = JSON.parse(await readText(entry));
+          } catch (error) {
+            continue;
+          }
+          if (!json || typeof json !== "object") continue;
+          const values = Array.isArray(json.values)
+            ? json.values
+            : typeof json.values === "string" ? [json.values]
+              : Array.isArray(json) ? json : [];
+          if (json.replace === true) list.length = 0;
+          for (const value of values) {
+            const id = typeof value === "string"
+              ? value
+              : (value && typeof value === "object" && value.id ? String(value.id) : "");
+            if (id && !list.includes(id)) list.push(id);
+          }
+        }
+        if (list.length) defs.set(tag, list);
+      }
+      for (const entry of tagScriptFiles) {
+        let text = "";
+        try {
+          text = await readText(entry);
+        } catch (error) {
+          continue;
+        }
+        applyTagScript(text, defs);
+      }
+      const expanded = new Map();
+      const expand = (tag, stack) => {
+        const k = String(tag).replace(/^#/, "").toLowerCase();
+        if (!k) return [];
+        if (expanded.has(k)) return expanded.get(k);
+        if (stack.has(k)) return [];
+        const out = [];
+        const push = (id) => { if (id && !out.includes(id)) out.push(id); };
+        stack.add(k);
+        for (const value of defs.get(k) || []) {
+          if (typeof value === "string" && value.startsWith("#")) {
+            for (const nested of expand(value, stack)) push(nested);
+          } else {
+            push(value);
+          }
+        }
+        stack.delete(k);
+        expanded.set(k, out);
+        return out;
+      };
+      const table = {};
+      for (const tag of defs.keys()) table[tag] = expand(tag, new Set());
+      return table;
+    })();
+    return tagTablePromise;
+  }
+
   // ------------------------------------------------------------------ 语言文件
   // 合并所有已索引的 assets/<ns>/lang/<locale>.json（模组 jar + 资源包 + kubejs），
   // 供物品中文名查询；缺中文的模组可再用 en_us 兜底。
@@ -872,5 +1150,5 @@
     return out;
   }
 
-  root.MCResources = { index, stats, key, parseRef, has, resolveKey, scanRoot, indexZip, blobUrl, itemTexture, modelData, geoData, textureMeta, displayUrl, readLangTable };
+  root.MCResources = { index, stats, key, parseRef, has, resolveKey, scanRoot, indexZip, blobUrl, itemTexture, itemLayers, modelData, geoData, readObj, textureMeta, displayUrl, readLangTable, readItemTags };
 })(typeof window !== "undefined" ? window : globalThis);
