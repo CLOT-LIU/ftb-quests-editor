@@ -18,7 +18,16 @@
     ["rsquare", "圆角方形"],
     ["diamond", "菱形"],
     ["hexagon", "六边形"],
-    ["octagon", "八边形"]
+    ["octagon", "八边形"],
+    ["pentagon", "五边形"],
+    ["heart", "心形"],
+    ["gear", "齿轮"],
+    ["none", "无外框"],
+    ["square_important", "方形（重要）"],
+    ["rsquare_important", "圆角方形（重要）"],
+    ["hexagon_important", "六边形（重要）"],
+    ["octagon_important", "八边形（重要）"],
+    ["gear_important", "齿轮（重要）"]
   ];
 
   const state = {
@@ -97,6 +106,25 @@
       gradient.appendChild(stop);
     });
     defs.appendChild(gradient);
+
+    // 重要任务（*_important 形状）的暖棕填充，对应资源包里橙金色轮廓的配色
+    const warmGradient = document.createElementNS(NS, "radialGradient");
+    warmGradient.setAttribute("id", "nodeFillImportant");
+    warmGradient.setAttribute("cx", "50%");
+    warmGradient.setAttribute("cy", "15%");
+    warmGradient.setAttribute("r", "85%");
+    [
+      ["0%", "#6b4c29"],
+      ["58%", "#47311b"],
+      ["100%", "#22160c"]
+    ].forEach(([offset, color]) => {
+      const stop = document.createElementNS(NS, "stop");
+      stop.setAttribute("offset", offset);
+      stop.setAttribute("stop-color", color);
+      stop.setAttribute("stop-opacity", "0.98");
+      warmGradient.appendChild(stop);
+    });
+    defs.appendChild(warmGradient);
 
     const root = document.createElementNS(NS, "g");
     root.setAttribute("id", "shapeRoot");
@@ -841,14 +869,17 @@
     const diameter = Math.max(22, CFG.CELL * questSize(quest) * elemScale());
     const target = isLink ? findQuestById(quest.linked_quest) : null;
     const shape = isLink ? "rsquare" : shapeOf(quest, chapter);
-    const d = shapePathD(shape, diameter / 2);
+    const { base: baseShape, important } = shapeInfo(shape);
+    // FTB 的 "none" 形状（QuestShape.shouldDraw=false）在游戏里不绘制外框
+    const shapeNone = baseShape === "none";
+    const d = shapePathD(baseShape, diameter / 2);
 
     const g = document.createElementNS(NS, "g");
     g.setAttribute("transform", `translate(${cx} ${cy})`);
 
     const shapeEl = document.createElementNS(NS, "path");
     shapeEl.setAttribute("d", d);
-    shapeEl.setAttribute("class", "questShape");
+    shapeEl.setAttribute("class", shapeNone ? "questShape shapeNone" : important ? "questShape importantShape" : "questShape");
     g.appendChild(shapeEl);
 
     const ring = document.createElementNS(NS, "path");
@@ -1503,9 +1534,43 @@
 
   /* ================= 形状 ================= */
   function shapeOf(quest, chapter) {
-    const raw = quest.shape || chapter?.default_quest_shape || state.data?.default_quest_shape || "";
-    const value = String(raw).trim();
-    return value && value !== "" ? value : "circle";
+    // FTB 里 shape 为空（或 "default"）时依次回退章节默认形状、全局默认形状
+    for (const raw of [quest.shape, chapter?.default_quest_shape, state.data?.default_quest_shape]) {
+      const value = String(raw || "").trim();
+      if (value && value !== "default") return value;
+    }
+    return "circle";
+  }
+
+  // 资源包常用 <基础形状>_important 目录表示“重要任务”高亮形状（轮廓与基础形状相同）
+  function shapeInfo(shape) {
+    const raw = String(shape || "").trim().toLowerCase();
+    const important = raw.endsWith("_important");
+    const base = important ? raw.slice(0, -"_important".length) : raw;
+    return { base: base || "circle", important };
+  }
+
+  // FTB Quests 的 gear 形状：8 个圆角齿，齿顶/齿谷为圆弧、齿侧为斜线（128x128 贴图轮廓）
+  function gearPathD(r) {
+    const teeth = 8;
+    const step = 360 / teeth;
+    const rRoot = r * 0.775;
+    const tipHalf = 7.5;
+    const rootStart = 15;
+    const f = (v) => (Math.round(v * 100) / 100).toString();
+    const pt = (deg, rad) => {
+      const a = (deg * Math.PI) / 180;
+      return `${f(Math.cos(a) * rad)} ${f(Math.sin(a) * rad)}`;
+    };
+    const parts = [];
+    for (let i = 0; i < teeth; i++) {
+      const base = i * step;
+      parts.push(`${i === 0 ? "M" : "L"} ${pt(base - tipHalf, r)}`);
+      parts.push(`A ${f(r)} ${f(r)} 0 0 1 ${pt(base + tipHalf, r)}`);
+      parts.push(`L ${pt(base + rootStart, rRoot)}`);
+      parts.push(`A ${f(rRoot)} ${f(rRoot)} 0 0 1 ${pt(base + step - rootStart, rRoot)}`);
+    }
+    return `${parts.join(" ")} Z`;
   }
 
   function questSize(quest) {
@@ -1536,6 +1601,18 @@
         const c = r * 0.4142;
         return `M ${-c} ${-r} L ${c} ${-r} L ${r} ${-c} L ${r} ${c} L ${c} ${r} L ${-c} ${r} L ${-r} ${c} L ${-r} ${-c} Z`;
       }
+      case "pentagon": {
+        const pts = [];
+        for (let i = 0; i < 5; i++) {
+          const a = ((-90 + i * 72) * Math.PI) / 180;
+          pts.push(`${(Math.cos(a) * r).toFixed(2)} ${(Math.sin(a) * r).toFixed(2)}`);
+        }
+        return `M ${pts.join(" L ")} Z`;
+      }
+      case "heart":
+        return `M 0 ${r * 0.92} C ${-r * 0.3} ${r * 0.62} ${-r} ${r * 0.3} ${-r} ${-r * 0.25} C ${-r} ${-r * 0.75} ${-r * 0.52} ${-r} 0 ${-r * 0.45} C ${r * 0.52} ${-r} ${r} ${-r * 0.75} ${r} ${-r * 0.25} C ${r} ${r * 0.3} ${r * 0.3} ${r * 0.62} 0 ${r * 0.92} Z`;
+      case "gear":
+        return gearPathD(r);
       case "circle":
       default:
         return `M ${-r} 0 A ${r} ${r} 0 1 0 ${r} 0 A ${r} ${r} 0 1 0 ${-r} 0 Z`;
@@ -2062,6 +2139,13 @@
       option.value = key;
       option.textContent = label;
       control.appendChild(option);
+    }
+    // 当前值不在预设选项里时补一个选项，避免下拉框显示成空白
+    if (value && !options.some(([k]) => k === value)) {
+      const extra = document.createElement("option");
+      extra.value = value;
+      extra.textContent = value;
+      control.appendChild(extra);
     }
     control.value = value;
     control.addEventListener("change", () => onChange(control.value));

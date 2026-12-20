@@ -656,6 +656,22 @@ textarea {
   stroke: #e9eff8;
 }
 
+/* 重要任务（*_important 形状）：资源包里的橙金色轮廓 + 暖棕填充 */
+.questShape.importantShape {
+  fill: url(#nodeFillImportant);
+  stroke: #ffb600;
+}
+.questShape.importantShape.hoverShape {
+  stroke: #ffe0a0;
+}
+
+/* "none" 形状在游戏里不绘制外框 */
+.questShape.shapeNone,
+.questShape.shapeNone.hoverShape {
+  fill: none;
+  stroke: none;
+}
+
 .selRing {
   fill: none;
   stroke: rgba(255, 201, 74, 0.75);
