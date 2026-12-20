@@ -7,7 +7,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
-const SNBT = require("../snbt.js");
+const SNBT = require("../src/snbt.js");
 const { preview } = require("./preview.js");
 
 const EDITOR_DIR = path.resolve(__dirname, "..");

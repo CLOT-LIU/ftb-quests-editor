@@ -11,15 +11,27 @@
   const RENDER_SIZE = 128;          // 内部渲染分辨率，显示时再缩放
   const cache = new Map();          // 物品 id -> Promise<string|null>
 
+  // 解析/渲染诊断（供离线测试与排查用）
+  const diagnostics = {
+    unsupportedBuiltins: new Set(),
+    missingTextures: new Set(),
+    uvOutOfRange: new Set(),
+    geoIssues: new Set(),
+    objIssues: new Set(),
+    unsupportedLoaders: new Set(),
+  };
+
   // block/block 给方块物品用的 GUI 视角
   const BLOCK_GUI = { rotation: [30, 225, 0], translation: [0, 0, 0], scale: [0.625, 0.625, 0.625] };
 
-  // 内置方块父模型：面 -> 纹理变量名（这些模型没有 json 文件，几何体由代码提供）
+  // 方盒类内置父模型（这些模型正常情况下有 json 文件，仅在缺少原版/模组资源时作为兜底）：
+  // 面 -> 纹理变量名。all 作为其余面的默认变量。
+  const SIX_FACES = { down: "#down", up: "#up", north: "#north", south: "#south", west: "#west", east: "#east", all: "#all" };
   const CUBE_PARENTS = {
     "block/cube": { down: "#down", up: "#up", north: "#north", south: "#south", west: "#west", east: "#east" },
     // 与原版 block/cube_all 一致：几何是 block/cube 的六面，all 只是给六面提供默认贴图；
     // 模型可以直接覆盖 up/down/north/... 六个面（如 mining_dimension:teleporter）
-    "block/cube_all": { down: "#down", up: "#up", north: "#north", south: "#south", west: "#west", east: "#east" },
+    "block/cube_all": { down: "#down", up: "#up", north: "#north", south: "#south", west: "#west", east: "#east", all: "#all" },
     "block/cube_bottom_top": { down: "#bottom", up: "#top", all: "#side" },
     "block/cube_top": { up: "#top", all: "#side" },
     "block/cube_column": { down: "#end", up: "#end", all: "#side" },
@@ -30,8 +42,14 @@
     "block/orientable_vertical": { down: "#top", up: "#bottom", north: "#front", all: "#side" },
     "block/button": { all: "#texture" },
     "block/button_pressed": { all: "#texture" },
+    "block/button_inventory": { all: "#texture" },
     "block/thin_block": { all: "#texture" },
   };
+  // 同族的未列出变体（如 cube_all_inner / cube_column_* 变体）按方盒六面兜底
+  const CUBE_FAMILY = /^block\/(cube|orientable)/;
+
+  // 十字植物类内置父模型：两片交叉贴图面（与原版 block/cross 的默认几何一致）
+  const CROSS_PARENTS = new Set(["block/cross", "block/tinted_cross"]);
 
   // 每个面的 UV 基准：纹理左上角落在模型盒的哪个角（0/1 表示 min/max），
   // 以及 u（纹理向右）和 v（纹理向下）在模型空间的方向。取自 Minecraft 的默认面 UV。
@@ -66,11 +84,23 @@
     return [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]];
   }
 
-  // 元素自带的旋转是绕 origin、沿单轴
+  // 元素自带的旋转是绕 origin、沿单轴；rescale 时沿垂直于旋转轴的两个方向放大 1/cos(angle)（原版 FaceBakery 语义）
   function rotateElement(v, rotation) {
     if (!rotation || !rotation.angle) return v;
     const origin = Array.isArray(rotation.origin) ? rotation.origin : [8, 8, 8];
-    return add(rotateAxis(sub(v, origin), rotation.axis || "y", rotation.angle), origin);
+    const axis = rotation.axis || "y";
+    let d = rotateAxis(sub(v, origin), axis, rotation.angle);
+    if (rotation.rescale) {
+      const rad = (rotation.angle * Math.PI) / 180;
+      const c = Math.cos(rad);
+      if (Math.abs(c) > 1e-6) {
+        const f = 1 / c;
+        if (axis === "x") d = [d[0], d[1] * f, d[2] * f];
+        else if (axis === "y") d = [d[0] * f, d[1], d[2] * f];
+        else d = [d[0] * f, d[1] * f, d[2]];
+      }
+    }
+    return add(d, origin);
   }
 
   // 三轴欧拉旋转（Bedrock/GeckoLib  bone / cube 的 rotation:[rx,ry,rz]），绕 pivot。
@@ -101,6 +131,11 @@
       const next = textures[ref.slice(1)];
       return next ? resolveTextureRef(next, textures, depth + 1) : null;
     }
+    // 容忍省略 # 的裸变量名（如 buildersaddition 的 "stripped"）：先查当前模型变量表
+    if (!ref.includes(":") && textures && Object.prototype.hasOwnProperty.call(textures, ref)) {
+      const next = textures[ref];
+      return next ? resolveTextureRef(next, textures, depth + 1) : null;
+    }
     const colon = ref.indexOf(":");
     return {
       ns: colon >= 0 ? ref.slice(0, colon) : "minecraft",
@@ -117,26 +152,57 @@
     return { from: [0, 0, 0], to: [16, 16, 16], faces };
   }
 
-  // 把模型解释成可渲染的立方体集合；平面 / 实体模型返回 null
+  // 原版 block/cross 的默认几何：两片竖直交叉、绕 Y 旋转 ±45° 且 rescale 的薄平面
+  function makeCrossElements(textureVar) {
+    const face = { uv: [0, 0, 16, 16], texture: textureVar };
+    return [
+      {
+        from: [0.8, 0, 8], to: [15.2, 16, 8],
+        rotation: { origin: [8, 8, 8], axis: "y", angle: 45, rescale: true },
+        shade: false,
+        faces: { north: { ...face }, south: { ...face } },
+      },
+      {
+        from: [8, 0, 0.8], to: [8, 16, 15.2],
+        rotation: { origin: [8, 8, 8], axis: "y", angle: 45, rescale: true },
+        shade: false,
+        faces: { west: { ...face }, east: { ...face } },
+      },
+    ];
+  }
+
+  // 把模型解释成可渲染的元素集合；平面 / 实体模型返回 null
   function interpretModel(data) {
     if (!data || !data.found) return null;
     const builtin = String(data.builtin || "");
     const builtinPath = builtin.includes(":") ? builtin.slice(builtin.indexOf(":") + 1) : builtin;
+    const textures = { ...(data.textures || {}) };
 
     let elements = Array.isArray(data.elements) && data.elements.length ? data.elements : null;
     if (!elements) {
-      let cube = CUBE_PARENTS[builtinPath];
-      if (!cube) {
-        // 渲染层后缀不改变几何体：cube_all_cutout / cube_all_cutout_mipped / cube_all_translucent 等同 cube_all
-        const stripped = builtinPath.replace(/_(cutout_mipped|cutout|translucent|mirrored)$/, "");
-        if (stripped !== builtinPath) cube = CUBE_PARENTS[stripped];
+      const stripped = builtinPath.replace(/_(cutout_mipped|cutout|translucent|mirrored|emissive)$/, "");
+      if (CROSS_PARENTS.has(builtinPath) || CROSS_PARENTS.has(stripped)) {
+        // 模组十字模型有时不写 cross 变量：按兼容顺序取一个已有的贴图键并映射成 #cross
+        if (textures.cross === undefined) {
+          const alt = ["all", "texture", "side", "layer0"].find((k) => typeof textures[k] === "string" && !String(textures[k]).startsWith("#"));
+          if (alt) textures.cross = textures[alt];
+        }
+        elements = makeCrossElements("#cross");
+      } else {
+        let cube = CUBE_PARENTS[builtinPath] || CUBE_PARENTS[stripped];
+        if (!cube && CUBE_FAMILY.test(stripped)) cube = SIX_FACES;
+        if (!cube) {
+          if (builtinPath && builtinPath !== "block/block" && !builtin.includes("builtin/entity")
+            && !builtin.includes("generated") && !builtin.includes("handheld")) {
+            diagnostics.unsupportedBuiltins.add(builtinPath);
+          }
+          return null;          // item/generated、builtin/entity 等都不是几何体
+        }
+        elements = [makeCube(cube)];
       }
-      if (!cube) return null;          // item/generated、builtin/entity、block/cross 等都不是几何体
-      elements = [makeCube(cube)];
     }
 
     // 仅写了 all 的方块/方块物品：六个面变量缺省时回退到 #all
-    const textures = { ...(data.textures || {}) };
     if (textures.all !== undefined) {
       for (const dir of ["down", "up", "north", "south", "west", "east"]) {
         if (textures[dir] === undefined) textures[dir] = "#all";
@@ -159,6 +225,32 @@
   const BACKPACK_PARTS = ["block/backpack_base", "block/backpack_front_pouch", "block/backpack_left_pouch", "block/backpack_right_pouch"];
   const BACKPACK_TINTS = { 0: [204, 97, 58], 1: [98, 46, 26] }; // 0xCC613A / 0x622E1A
 
+  // 物品 id 与模组实际 geo 文件名不一致时的显式映射（贴图相对于 assets/<ns>/textures/）
+  const GEO_ALIASES = {
+    "ars_nouveau:enchanters_sword": { geo: "sword", texKeys: ["item/enchanters_sword"] },
+    "ars_nouveau:enchanters_shield": { geo: "shield", texKeys: ["item/enchanters_shield"] },
+    "ars_nouveau:spell_bow": { geo: "spellbow", texKeys: ["item/spellbow"] },
+  };
+
+  // 按物品的 ItemColors/BlockColors 规则给带 tintindex 的面补上染色（无规则时保持原版白色）。
+  // 已有的 model.tints（如背包自定义 loader 的固定色）优先保留。
+  function applyItemTints(model, quads, itemId, res, nbt = null) {
+    if (!model || typeof res.itemTint !== "function") return;
+    let tints = model.tints ? { ...model.tints } : null;
+    for (const q of quads || []) {
+      if (!q || !(q.tintIndex >= 0)) continue;
+      if (tints && tints[q.tintIndex]) continue;
+      const rgb = res.itemTint(itemId, q.tintIndex, nbt);
+      if (rgb) {
+        if (!tints) tints = {};
+        tints[q.tintIndex] = rgb;
+      } else if (typeof res.noteUntinted === "function") {
+        res.noteUntinted(itemId);
+      }
+    }
+    model.tints = tints;
+  }
+
   async function buildBackpackModel(ns, data, res) {
     const elements = [];
     let textures = {};
@@ -180,8 +272,8 @@
       elements,
       textures,
       textureSize,
-      // 与 BackpackBakedModel.createItemTransforms 的 GUI 视角一致
-      display: { gui: { rotation: [30, 225, 0], scale: [0.9, 0.9, 0.9] } },
+      // 与 BackpackBakedModel.createItemTransforms 的 GUI 视角一致（模型链上写了 display.gui 时以它为准）
+      display: { gui: (data.display && data.display.gui) || { rotation: [30, 225, 0], scale: [0.9, 0.9, 0.9] } },
       tints: BACKPACK_TINTS,
     });
   }
@@ -227,8 +319,44 @@
     return cv;
   }
 
-  // 生成面的四个顶点（模型坐标）与归一化的 UV 范围
-  function buildQuad(element, dir, face, textureSize) {
+  // 未写 uv 的面按 Blockbench 的自动 UV 规则从元素边界推导（单位仍为 0..16 的 UV 空间）
+  function autoFaceUv(dir, from, to) {
+    const x1 = from[0];
+    const y1 = from[1];
+    const z1 = from[2];
+    const x2 = to[0];
+    const y2 = to[1];
+    const z2 = to[2];
+    if (dir === "north" || dir === "south") return [x1, 16 - y2, x2, 16 - y1];
+    if (dir === "east" || dir === "west") return [z1, 16 - y2, z2, 16 - y1];
+    if (dir === "up") return [x1, z1, x2, z2];
+    return [x1, 16 - z2, x2, 16 - z1];
+  }
+
+  // Java 模型的面 UV 默认以 16×16 为整张贴图（无论贴图实际分辨率或 texture_size），
+  // 只有同时满足“带 texture_size 且 UV 超出 16、但最大 UV 不超过 texture_size”时才按像素坐标模型处理。
+  function computeUvBase(model) {
+    const ts = Array.isArray(model.textureSize) ? model.textureSize : null;
+    if (!ts || (ts[0] <= 16 && ts[1] <= 16)) return [16, 16];
+    let maxUv = 0;
+    let over = false;
+    for (const el of model.elements || []) {
+      for (const face of Object.values((el && el.faces) || {})) {
+        if (!face || !Array.isArray(face.uv) || face.uv.length !== 4) continue;
+        for (const v of face.uv) {
+          const n = Number(v);
+          if (!Number.isFinite(n)) continue;
+          if (n > 16 || n < 0) over = true;
+          if (n > maxUv) maxUv = n;
+        }
+      }
+    }
+    if (over && maxUv <= Math.max(ts[0], ts[1])) return [ts[0], ts[1]];
+    return [16, 16];
+  }
+
+  // 生成面的四个顶点（模型坐标）与归一化的 UV 范围；uvDen 为 UV 空间的宽高分母
+  function buildQuad(element, dir, face, uvDen) {
     const basis = FACE_UV_BASIS[dir];
     const from = Array.isArray(element.from) ? element.from : [0, 0, 0];
     const to = Array.isArray(element.to) ? element.to : [16, 16, 16];
@@ -250,7 +378,7 @@
       basis.v[2] * size[2],
     ];
 
-    const ts = textureSize;
+    const ts = uvDen;
     // uv [x1, y1, x2, y2] 直接对应面的两个对角顶点：corner↔(x1,y1)、对角↔(x2,y2)。
     // Minecraft 允许 x1>x2 或 y1>y2（表示该方向翻转），不能用 min/max 规整，否则会丢失翻转。
     let u1 = 0;
@@ -340,8 +468,9 @@
   // 把 geo.json 展平成统一的 quad 列表。返回 { quads, model } 或 null。
   // options: { texKeys?: ["item/xxx"], tier?: 1|2|3 } 供特殊物品（如法术书）覆盖贴图/骨骼
   function buildGeoModel(geo, name, ns, res, displayGui, options) {
+    const geoId = `${ns}:${name}`;
     const bones = Array.isArray(geo.bones) ? geo.bones : [];
-    if (!bones.length) return null;
+    if (!bones.length) { diagnostics.geoIssues.add(`${geoId}:no-bones`); return null; }
     const textureSize = [geo.textureWidth || 16, geo.textureHeight || 16];
     const bonesByName = Object.create(null);
     for (const b of bones) bonesByName[b.name] = b;
@@ -359,7 +488,7 @@
       const k = res.resolveKey(res.key(cNs, cPath));
       if (typeof res.has === "function" ? res.has(k) : true) { texRef = { ns: cNs, path: cPath }; break; }
     }
-    if (!texRef) return null;
+    if (!texRef) { diagnostics.geoIssues.add(`${geoId}:no-texture`); return null; }
 
     // geo 坐标原点在模型中心（0），Minecraft 元素空间原点在角（0..16），整体 +8 平移对齐。
     const GEO_OFFSET = 8;
@@ -401,11 +530,15 @@
         }
         const cubePivot = Array.isArray(cube.pivot) ? cube.pivot : (Array.isArray(bone.pivot) ? bone.pivot : [0, 0, 0]);
         const cubeRot = Array.isArray(cube.rotation) ? cube.rotation : null;
+        // Bedrock 的 mirror 标志：贴图 U 方向左右翻转（与 GeckoLib 用对侧面顶点取 UV 的效果一致）
+        const mirror = cube.mirror === true;
 
         for (const dir of Object.keys(FACE_UV_BASIS)) {
           const f = faces[dir];
           if (!f) continue;
-          const q = buildQuad({ from: mFrom, to: mTo }, dir, { uv: geoFaceUv(f) }, textureSize);
+          const rawUv = geoFaceUv(f);
+          const quadUv = mirror ? [rawUv[2], rawUv[1], rawUv[0], rawUv[3]] : rawUv;
+          const q = buildQuad({ from: mFrom, to: mTo }, dir, { uv: quadUv }, textureSize);
 
           // 先在骨骼局部空间取 4 个角点，烘焙 cube 自身旋转 + 整条骨骼链的旋转，再平移到模型空间。
           const c0 = q.corner;
@@ -431,7 +564,7 @@
         }
       }
     }
-    if (!quads.length) return null;
+    if (!quads.length) { diagnostics.geoIssues.add(`${geoId}:no-quads`); return null; }
 
     const rotation = displayGui && Array.isArray(displayGui.rotation) ? displayGui.rotation : [0, 0, 0];
     const guiScale = displayGui && Array.isArray(displayGui.scale) ? displayGui.scale : [1, 1, 1];
@@ -441,30 +574,69 @@
   // --------------------------------------------------------- 标准模型 -> quads
   function buildStandardQuads(model) {
     const quads = [];
+    const uvDen = computeUvBase(model);
+    const isDefaultUv = uvDen[0] === 16 && uvDen[1] === 16;
     for (const element of model.elements) {
-      const faceList = element && typeof element.faces === "object" && element.faces ? element.faces : {};
+      if (!element) continue;
+      const faceList = typeof element.faces === "object" && element.faces ? element.faces : {};
+      const origFrom = Array.isArray(element.from) ? element.from : [0, 0, 0];
+      const origTo = Array.isArray(element.to) ? element.to : [16, 16, 16];
+      const inflate = typeof element.inflate === "number" ? element.inflate : 0;
+      const from = [origFrom[0] - inflate, origFrom[1] - inflate, origFrom[2] - inflate];
+      const to = [origTo[0] + inflate, origTo[1] + inflate, origTo[2] + inflate];
+      const elForQuad = inflate ? { ...element, from, to } : element;
+      const rot = element.rotation && element.rotation.angle ? element.rotation : null;
       for (const [dir, face] of Object.entries(faceList)) {
         if (!FACE_UV_BASIS[dir] || !face) continue;
-        const ref = resolveTextureRef(face.texture || "#particle", model.textures);
-        if (!ref) continue;
-        // Java 模型的面 UV 恒为 0..16 的相对空间（标记了 texture_size 也一样，
-        // 如 artifacts:mimic_spawn_egg 的 texture_size 是 64x64，但 uv 仍按 16 写），
-        // 不能用 texture_size 当分母，否则只采样到贴图左上角一小块。
-        const q = buildQuad(element, dir, face, [16, 16]);
+        let ref = resolveTextureRef(face.texture || "#particle", model.textures);
+        if (!ref) ref = resolveTextureRef("#particle", model.textures);
+        if (!ref) {
+          diagnostics.missingTextures.add(`${model.__id || "model"}:${dir}:${face.texture || "?"}`);
+          continue;
+        }
+        // 未写 uv 的面按自动 UV 规则推导（原版 block/cube 等基础模型的六个面就没有 uv）
+        const rawUv = Array.isArray(face.uv) && face.uv.length === 4 ? face.uv : autoFaceUv(dir, origFrom, origTo);
+        if (isDefaultUv && rawUv.some((v) => Number(v) > 16 || Number(v) < 0)) {
+          diagnostics.uvOutOfRange.add(model.__id || `${dir}:${rawUv.join(",")}`);
+        }
+        const q = buildQuad(elForQuad, dir, { ...face, uv: rawUv }, uvDen);
+        // 把元素旋转（含 rescale）烘焙进顶点，后续投影/光栅化只做视角变换
+        let corner = q.corner;
+        let du = q.du;
+        let dv = q.dv;
+        if (rot) {
+          const p0 = rotateElement(q.corner, rot);
+          const p1 = rotateElement(add(q.corner, q.du), rot);
+          const p3 = rotateElement(add(q.corner, q.dv), rot);
+          corner = p0;
+          du = sub(p1, p0);
+          dv = sub(p3, p0);
+        }
         const tintIndex = typeof face.tintindex === "number" ? face.tintindex : -1;
-        quads.push({ corner: q.corner, du: q.du, dv: q.dv, uv: q.uv, dir, ref, rotation: q.rotation, faceRotation: q.faceRotation, tintIndex });
+        quads.push({
+          corner, du, dv,
+          uv: q.uv,
+          dir, ref,
+          rotation: null,
+          faceRotation: q.faceRotation,
+          tintIndex,
+          shade: element.shade === false ? 1 : undefined,
+        });
       }
     }
     return quads;
   }
 
   // --------------------------------------------------------- Forge OBJ 模型
-  // 解析 .obj 文本并三角化。顶点坐标按方块单位换算（OBJ 的 0..1 -> 0..16）；
+  // 解析 .obj 文本并三角化/扇形切分多边形：支持 v / vt / vn / usemtl / 负索引。
+  // 顶点坐标按方块单位换算（OBJ 的 0..1 -> 0..16）；
   // flipV 对应模型 JSON 的 flip_v（OBJ 的 UV 原点在左下，需翻成 Minecraft 的左上原点）。
   function parseObj(text, flipV) {
     const positions = [];
     const uvs = [];
+    const normals = [];
     const triangles = [];
+    let material = "";
     const lines = String(text || "").split(/\r?\n/);
     for (const rawLine of lines) {
       const line = rawLine.trim();
@@ -477,21 +649,30 @@
         const u = Number(parts[1]);
         const v = Number(parts[2]);
         uvs.push(flipV ? [u, 1 - v] : [u, v]);
+      } else if (head === "vn" && parts.length >= 4) {
+        normals.push([Number(parts[1]), Number(parts[2]), Number(parts[3])]);
+      } else if (head === "usemtl") {
+        material = parts.slice(1).join(" ").trim();
       } else if (head === "f" && parts.length >= 4) {
         const verts = [];
         for (let i = 1; i < parts.length; i++) {
           const bits = parts[i].split("/");
           const vi = parseInt(bits[0], 10);
           const ti = bits[1] ? parseInt(bits[1], 10) : 0;
+          const ni = bits[2] ? parseInt(bits[2], 10) : 0;
           const pi = vi < 0 ? positions.length + vi : vi - 1;
           const ui = ti < 0 ? uvs.length + ti : ti - 1;
+          const nni = ni < 0 ? normals.length + ni : ni - 1;
           if (!positions[pi]) continue;
-          verts.push({ p: positions[pi], uv: uvs[ui] || [0, 0] });
+          verts.push({ p: positions[pi], uv: uvs[ui] || [0, 0], vn: normals[nni] || null });
         }
         for (let i = 1; i + 1 < verts.length; i++) {
+          const vs = [verts[0], verts[i], verts[i + 1]];
           triangles.push({
-            p: [verts[0].p, verts[i].p, verts[i + 1].p],
-            uv: [verts[0].uv, verts[i].uv, verts[i + 1].uv],
+            p: vs.map((v) => v.p),
+            uv: vs.map((v) => v.uv),
+            vn: vs.map((v) => v.vn),
+            material,
           });
         }
       }
@@ -521,18 +702,34 @@
     return v;
   }
 
-  function resolveObjTexture(data) {
+  // 方向向量只做旋转/缩放，不平移
+  function applyObjDirTransform(n, transform) {
+    if (!transform || typeof transform !== "object") return n;
+    let v = n;
+    if (Array.isArray(transform.rotation)) {
+      v = rotateEuler(v, [0, 0, 0], transform.rotation.map((x) => Number(x) || 0));
+    }
+    const scale = typeof transform.scale === "number" ? [transform.scale, transform.scale, transform.scale]
+      : Array.isArray(transform.scale) ? transform.scale.map((x) => Number(x) || 1) : [1, 1, 1];
+    return [v[0] * scale[0], v[1] * scale[1], v[2] * scale[2]];
+  }
+
+  // Forge OBJ 的材质名（usemtl）对应模型 JSON textures 里的同名变量；没有则退回 default 等显式键
+  function resolveObjTexture(data, material) {
     const textures = data.textures || {};
-    const candidates = [];
-    for (const name of ["default", "all", "texture", "layer0"]) {
-      if (typeof textures[name] === "string") candidates.push(textures[name]);
+    const names = [];
+    if (material) names.push(material);
+    names.push("default", "all", "texture", "layer0");
+    for (const name of Object.keys(textures)) {
+      if (name !== "particle") names.push(name);
     }
-    for (const [name, value] of Object.entries(textures)) {
-      if (name === "particle" || typeof value !== "string") continue;
-      if (!candidates.includes(value)) candidates.push(value);
-    }
-    for (const candidate of candidates) {
-      const ref = resolveTextureRef(candidate, textures);
+    const seen = new Set();
+    for (const name of names) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const value = textures[name];
+      if (typeof value !== "string") continue;
+      const ref = resolveTextureRef(value, textures);
       if (ref) return ref;
     }
     return null;
@@ -540,30 +737,44 @@
 
   // loader: forge:obj 的模型（如 bloodmagic:altar）-> { quads, model }
   async function buildObjModel(data, res) {
+    const objId = String(data.objModel || "obj");
     if (!data || typeof res.readObj !== "function") return null;
     const ref = String(data.objModel || "");
     if (!ref) return null;
     const text = await res.readObj(ref);
-    if (!text) return null;
+    if (!text) { diagnostics.objIssues.add(`${objId}:not-found`); return null; }
     const triangles = parseObj(text, data.flipV === true);
-    if (!triangles.length) return null;
-    const texRef = resolveObjTexture(data);
-    if (!texRef) return null;
+    if (!triangles.length) { diagnostics.objIssues.add(`${objId}:no-faces`); return null; }
     const transform = data.modelTransform || null;
     const gui = { ...BLOCK_GUI, ...(data.display?.gui || {}) };
-    const quads = triangles.map((tri) => {
+    const quads = [];
+    for (const tri of triangles) {
+      const texRef = resolveObjTexture(data, tri.material);
+      if (!texRef) {
+        diagnostics.objIssues.add(`${objId}:material:${tri.material || "?"}`);
+        continue;
+      }
       const p = tri.p.map((v) => applyObjTransform(v, transform));
-      return {
+      // 法线：优先用 OBJ 的 vn（三个顶点法线之和），否则用几何外法线
+      let normal = null;
+      if (tri.vn && tri.vn.every(Boolean)) {
+        let acc = [0, 0, 0];
+        for (const vn of tri.vn) acc = add(acc, applyObjDirTransform(vn, transform));
+        if (Math.hypot(acc[0], acc[1], acc[2]) > 1e-6) normal = acc;
+      }
+      quads.push({
         tri: true,
         outward: true, // OBJ 面按逆时针绕序，du×dv 即外法线
         corner: p[0],
         du: sub(p[1], p[0]),
         dv: sub(p[2], p[0]),
         uv3: tri.uv,
+        normal,
         dir: "obj",
         ref: texRef,
-      };
-    });
+      });
+    }
+    if (!quads.length) return null;
     return {
       quads,
       model: {
@@ -623,7 +834,7 @@
   // loader: sophisticatedstorage:barrel / limited_barrel。
   // 物品图标（无 NBT）= 默认橡木的桶身 base + 阶级 tier 两个部件，几何都来自 barrel_part/base。
   // 部件定义在模型 JSON 的 model_parts 里，沿 parent 链逐层覆盖；wood_overrides.oak 再覆盖 base 等贴图。
-  async function buildBarrelModel(ns, data, res) {
+  async function buildBarrelModel(ns, data, res, nbt = null) {
     const layers = Array.isArray(data.layers) ? data.layers : [];
     const parts = {};
     const mergePart = (name, def) => {
@@ -639,8 +850,11 @@
         for (const [name, def] of Object.entries(layer.model_parts)) mergePart(name, def);
       }
     }
+    // 物品 NBT 的 woodType 指定木种；没有 NBT 时按原版默认橡木 oak
+    const woodKey = nbt && typeof nbt.woodType === "string" && nbt.woodType ? nbt.woodType.toLowerCase() : "oak";
     for (const layer of layers) {
-      const wood = layer && layer.wood_overrides && layer.wood_overrides.oak;
+      const overrides = layer && layer.wood_overrides && typeof layer.wood_overrides === "object" ? layer.wood_overrides : null;
+      const wood = overrides && (overrides[woodKey] || overrides.oak);
       if (wood && typeof wood === "object") {
         for (const [name, def] of Object.entries(wood)) mergePart(name, def);
       }
@@ -759,10 +973,296 @@
     return { quads: buildStandardQuads(model), model };
   }
 
+  // 原版盾牌（item/shield 是 builtin/entity，BEWLR 用 ShieldModel 渲染）：
+  // 还原 ShieldModel.createLayer() 的 plate / handle 两个盒（实体模型 64x64 贴图布局），
+  // 默认无 NBT 时正面用 entity/shield_base_nopattern（带金属包的木盾面），背面是木板。
+  function buildShieldElements() {
+    const S = 16 / 64;
+    const uv = (x1, y1, x2, y2) => [x1 * S, y1 * S, x2 * S, y2 * S];
+    const box = (u, v, from, size) => {
+      const [dx, dy, dz] = size;
+      const [fx, fy, fz] = from;
+      const u0 = u;
+      return {
+        from: [8 + fx, 8 - (fy + dy), 8 - (fz + dz)],
+        to: [8 + fx + dx, 8 - fy, 8 - fz],
+        faces: {
+          // 实体模型里盾牌的装饰正面在 south 侧 UV（第二列），这里映射到朝向相机的 north 几何面
+          north: { texture: "#shield", uv: uv(u0 + dz, v + dz, u0 + dz + dx, v + dz + dy) },
+          south: { texture: "#shield", uv: uv(u0 + dz + dx + dz, v + dz, u0 + dz + dx + dz + dx, v + dz + dy) },
+          east: { texture: "#shield", uv: uv(u0, v + dz, u0 + dz, v + dz + dy) },
+          west: { texture: "#shield", uv: uv(u0 + dz + dx, v + dz, u0 + dz + dx + dz, v + dz + dy) },
+          up: { texture: "#shield", uv: uv(u0 + dz, v, u0 + dz + dx, v + dz) },
+          down: { texture: "#shield", uv: uv(u0 + dz + dx, v, u0 + dz + dx + dx, v + dz) },
+        },
+      };
+    };
+    return [
+      box(0, 0, [-6, -11, -2], [12, 22, 1]),   // plate
+      box(26, 10, [-1, -3, -1], [2, 6, 6]),    // handle
+    ];
+  }
+
+  async function buildShieldModel(res) {
+    const data = await res.modelData("minecraft", "item/shield");
+    const gui = { ...BLOCK_GUI, ...((data && data.found && data.display?.gui) || {}) };
+    const texKeys = ["minecraft:entity/shield_base_nopattern", "minecraft:entity/shield_base"];
+    const texKey = texKeys.find((k) => typeof res.has !== "function" || res.has(k));
+    if (!texKey) return null;
+    const model = {
+      elements: buildShieldElements(),
+      textures: { shield: texKey },
+      textureSize: [64, 64],
+      rotation: Array.isArray(gui.rotation) ? gui.rotation : BLOCK_GUI.rotation,
+      guiScale: Array.isArray(gui.scale) ? gui.scale : BLOCK_GUI.scale,
+      tints: null,
+    };
+    return { quads: buildStandardQuads(model), model };
+  }
+
+  // ----------------------------------------------- 软件光栅化（Z-buffer）+ 纹理采样
+  // 按 Blockbench 的方式把每个面三角化后逐像素渲染：深度缓冲决定遮挡（不再依赖画家算法排序），
+  // 不透明像素写深度，半透明像素按面深度从远到近混合；UV 采样对越界值 clamp-to-edge。
+  const SUPERSAMPLE = 2;              // 内部超采样倍数，最后缩回 RENDER_SIZE
+
+  async function loadTexPixels(res, texKey) {
+    const img = await loadImage(res, texKey);
+    if (!img) return null;
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    if (!w || !h) return null;
+    const cv = document.createElement("canvas");
+    cv.width = w;
+    cv.height = h;
+    const c = cv.getContext && cv.getContext("2d");
+    if (!c || typeof c.getImageData !== "function") return null;
+    c.drawImage(img, 0, 0);
+    const data = c.getImageData(0, 0, w, h).data;
+    return { width: w, height: h, data };
+  }
+
+  function rasterizeTriangle(img, a, b, c, tex, mulR, mulG, mulB, pass) {
+    const W = img.W;
+    const H = img.H;
+    const area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (Math.abs(area) < 1e-9) return;
+    const minX = Math.max(0, Math.floor(Math.min(a.x, b.x, c.x)));
+    const maxX = Math.min(W - 1, Math.ceil(Math.max(a.x, b.x, c.x)));
+    const minY = Math.max(0, Math.floor(Math.min(a.y, b.y, c.y)));
+    const maxY = Math.min(H - 1, Math.ceil(Math.max(a.y, b.y, c.y)));
+    if (minX > maxX || minY > maxY) return;
+    const invArea = 1 / area;
+    const data = tex.data;
+    const tw = tex.width;
+    const th = tex.height;
+    const buf = img.buf;
+    const zbuf = img.zbuf;
+    for (let y = minY; y <= maxY; y++) {
+      const py = y + 0.5;
+      for (let x = minX; x <= maxX; x++) {
+        const px = x + 0.5;
+        const w0 = ((b.x - px) * (c.y - py) - (b.y - py) * (c.x - px)) * invArea;
+        if (w0 < 0) continue;
+        const w1 = ((c.x - px) * (a.y - py) - (c.y - py) * (a.x - px)) * invArea;
+        if (w1 < 0) continue;
+        const w2 = 1 - w0 - w1;
+        if (w2 < 0) continue;
+        const z = w0 * a.z + w1 * b.z + w2 * c.z;
+        const si = y * W + x;
+        const u = w0 * a.u + w1 * b.u + w2 * c.u;
+        const v = w0 * a.v + w1 * b.v + w2 * c.v;
+        // clamp-to-edge：UV 超出 0..1（如 embers 的 17/16）时取贴图边缘像素，与 GL clamp 一致
+        let tx = Math.floor(u * tw);
+        let ty = Math.floor(v * th);
+        if (tx < 0) tx = 0; else if (tx >= tw) tx = tw - 1;
+        if (ty < 0) ty = 0; else if (ty >= th) ty = th - 1;
+        const ti = (ty * tw + tx) * 4;
+        const al = data[ti + 3];
+        if (al < 8) continue;
+        const bi = si * 4;
+        if (pass === 0) {
+          if (al < 242) continue;
+          if (z <= zbuf[si]) continue;
+          zbuf[si] = z;
+          buf[bi] = data[ti] * mulR;
+          buf[bi + 1] = data[ti + 1] * mulG;
+          buf[bi + 2] = data[ti + 2] * mulB;
+          buf[bi + 3] = 255;
+        } else {
+          if (al >= 242) continue;
+          if (z < zbuf[si] - 1e-5) continue;
+          const aF = al / 255;
+          const inv = 1 - aF;
+          buf[bi] = data[ti] * mulR * aF + buf[bi] * inv;
+          buf[bi + 1] = data[ti + 1] * mulG * aF + buf[bi + 1] * inv;
+          buf[bi + 2] = data[ti + 2] * mulB * aF + buf[bi + 2] * inv;
+          buf[bi + 3] = 255 * aF + buf[bi + 3] * inv;
+        }
+      }
+    }
+  }
+
+  async function renderQuadsRaster(quads, model, res) {
+    if (!quads.length) return null;
+    const SS = SUPERSAMPLE;
+    const W = RENDER_SIZE * SS;
+    const H = RENDER_SIZE * SS;
+    const keys = [...new Set(quads.map((q) => res.resolveKey(res.key(q.ref.ns, q.ref.path))))];
+    const texCache = new Map();
+    await Promise.all(keys.map(async (k) => {
+      if (typeof res.has === "function" && !res.has(k)) diagnostics.missingTextures.add(k);
+      texCache.set(k, await loadTexPixels(res, k).catch(() => null));
+    }));
+    let anyTex = false;
+    for (const t of texCache.values()) if (t) { anyTex = true; break; }
+    if (!anyTex) return null;
+
+    const faces = [];
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const q of quads) {
+      const tex = texCache.get(res.resolveKey(res.key(q.ref.ns, q.ref.path)));
+      if (!tex) continue;
+      const ctxModel = { ...model, __rotation: q.rotation || null };
+      const p0 = projectPoint(q.corner, ctxModel);
+      const p1 = projectPoint(add(q.corner, q.du), ctxModel);
+      const p3 = projectPoint(add(q.corner, q.dv), ctxModel);
+      const p2 = q.tri ? null : projectPoint(add(add(q.corner, q.du), q.dv), ctxModel);
+      const pts = q.tri ? [p0, p1, p3] : [p0, p1, p2, p3];
+      let sumZ = 0;
+      for (const p of pts) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+        sumZ += p.z;
+      }
+      // 面光照与染色乘数
+      let shade = q.shade;
+      if (shade === undefined || shade === null) {
+        if (q.dir === "obj") {
+          let n = q.normal || cross(q.du, q.dv);
+          n = rotateAxis(n, "z", model.rotation[2] || 0);
+          n = rotateAxis(n, "y", model.rotation[1] || 0);
+          n = rotateAxis(n, "x", model.rotation[0] || 0);
+          const len = Math.hypot(n[0], n[1], n[2]) || 1;
+          const dot = (n[0] * 0.28 + n[1] * 0.62 + n[2] * 0.73) / len;
+          shade = Math.round((0.55 + 0.45 * Math.max(0, Math.min(1, dot))) * 10) / 10;
+        } else {
+          shade = FACE_SHADE[q.dir] ?? 0.8;
+        }
+      }
+      const tint = model.tints && q.tintIndex >= 0 && model.tints[q.tintIndex] ? model.tints[q.tintIndex] : null;
+      const mulR = shade * (tint ? tint[0] / 255 : 1);
+      const mulG = shade * (tint ? tint[1] / 255 : 1);
+      const mulB = shade * (tint ? tint[2] / 255 : 1);
+      const uvs = q.tri ? q.uv3 : quadCornerUvs(q.uv, q.faceRotation);
+      faces.push({ q, tex, pts, uvs, mulR, mulG, mulB, depth: sumZ / pts.length });
+    }
+    if (!faces.length) return null;
+
+    const boxW = Math.max(1e-6, maxX - minX);
+    const boxH = Math.max(1e-6, maxY - minY);
+    const fit = (W * 0.92) / Math.max(boxW, boxH);
+    const offX = W / 2 - ((minX + maxX) / 2) * fit;
+    const offY = H / 2 - ((minY + maxY) / 2) * fit;
+
+    const img = {
+      W, H,
+      buf: new Float32Array(W * H * 4),
+      zbuf: new Float32Array(W * H).fill(-Infinity),
+    };
+    const drawFace = (face, pass) => {
+      const { q, tex, pts, uvs, mulR, mulG, mulB } = face;
+      const vert = (i) => ({
+        x: pts[i].x * fit + offX,
+        y: pts[i].y * fit + offY,
+        z: pts[i].z,
+        u: uvs[i][0],
+        v: uvs[i][1],
+      });
+      if (q.tri) {
+        rasterizeTriangle(img, vert(0), vert(1), vert(2), tex, mulR, mulG, mulB, pass);
+      } else {
+        rasterizeTriangle(img, vert(0), vert(1), vert(2), tex, mulR, mulG, mulB, pass);
+        rasterizeTriangle(img, vert(0), vert(2), vert(3), tex, mulR, mulG, mulB, pass);
+      }
+    };
+    for (const face of faces) drawFace(face, 0);
+    faces.sort((a, b) => a.depth - b.depth);
+    for (const face of faces) drawFace(face, 1);
+
+    // 降采样（预乘 alpha 均值）并输出 data URL
+    const canvas = document.createElement("canvas");
+    canvas.width = RENDER_SIZE;
+    canvas.height = RENDER_SIZE;
+    const ctx = canvas.getContext("2d");
+    if (!ctx || typeof ctx.createImageData !== "function" || typeof ctx.putImageData !== "function") return null;
+    const out = ctx.createImageData(RENDER_SIZE, RENDER_SIZE);
+    const od = out.data;
+    const inv = 1 / (SS * SS);
+    const buf = img.buf;
+    for (let y = 0; y < RENDER_SIZE; y++) {
+      for (let x = 0; x < RENDER_SIZE; x++) {
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        let a = 0;
+        for (let sy = 0; sy < SS; sy++) {
+          for (let sx = 0; sx < SS; sx++) {
+            const si = ((y * SS + sy) * W + (x * SS + sx)) * 4;
+            r += buf[si];
+            g += buf[si + 1];
+            b += buf[si + 2];
+            a += buf[si + 3];
+          }
+        }
+        r *= inv;
+        g *= inv;
+        b *= inv;
+        a *= inv;
+        const oi = (y * RENDER_SIZE + x) * 4;
+        if (a > 0.5) {
+          od[oi] = Math.min(255, (r * 255) / a);
+          od[oi + 1] = Math.min(255, (g * 255) / a);
+          od[oi + 2] = Math.min(255, (b * 255) / a);
+          od[oi + 3] = Math.round(a);
+        }
+      }
+    }
+    ctx.putImageData(out, 0, 0);
+    return canvas.toDataURL("image/png");
+  }
+
+  function canUseRaster() {
+    try {
+      const cv = document.createElement("canvas");
+      cv.width = 1;
+      cv.height = 1;
+      const c = cv.getContext && cv.getContext("2d");
+      return !!(c && typeof c.createImageData === "function" && typeof c.putImageData === "function"
+        && typeof c.getImageData === "function");
+    } catch (error) {
+      return false;
+    }
+  }
+
+  async function renderQuads(quads, model, res) {
+    if (!quads.length) return null;
+    if (canUseRaster()) {
+      const url = await renderQuadsRaster(quads, model, res);
+      if (url) return url;
+    }
+    return renderQuadsPainter(quads, model, res);
+  }
+
   // ----------------------------------------------- 统一投影 + 画家算法 + 仿射贴图
+  // （不支持 ImageData 的最小测试 mock 环境回退路径；正常浏览器/Node canvas 走上面的光栅化）
   // quads: [{ corner, du, dv, uv:[0..1], dir, ref, rotation }]
   // model: { rotation:[rx,ry,rz], guiScale:[sx,sy,sz] }
-  async function renderQuads(quads, model, res) {
+  async function renderQuadsPainter(quads, model, res) {
     if (!quads.length) return null;
 
     const keys = [...new Set(quads.map((q) => res.resolveKey(res.key(q.ref.ns, q.ref.path))))];
@@ -916,7 +1416,172 @@
     return canvas.toDataURL("image/png");
   }
 
-  async function draw(itemId) {
+  // ------------------------------------------------------------------ 物品 NBT 变体
+  function nbtNum(v) {
+    if (v && typeof v === "object" && v.__snbt === "number") {
+      const n = Number(v.value);
+      return Number.isFinite(n) ? n : null;
+    }
+    if (typeof v === "number") return Number.isFinite(v) ? v : null;
+    if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) return Number(v);
+    return null;
+  }
+
+  function nbtPotionRef(nbt) {
+    if (!nbt || typeof nbt !== "object") return "";
+    let p = nbt.Potion ?? nbt.potion;
+    if (!p && nbt["minecraft:potion_contents"] && typeof nbt["minecraft:potion_contents"] === "object") {
+      p = nbt["minecraft:potion_contents"].potion ?? nbt["minecraft:potion_contents"].Potion;
+    }
+    return typeof p === "string" ? p.trim() : "";
+  }
+
+  // 附魔光效：物品带 Enchantments / StoredEnchantments（含 1.20.5+ components）时识别
+  // 进度 JSON 里常见空标记 Enchantments:[] / [{}]（实际无附魔），不能误判为附魔物品
+  function hasEnchantments(nbt) {
+    if (!nbt || typeof nbt !== "object") return false;
+    const hasEntry = (list) => Array.isArray(list) && list.some((entry) => {
+      if (entry == null) return false;
+      return typeof entry === "object" ? Object.keys(entry).length > 0 : true;
+    });
+    for (const key of ["Enchantments", "StoredEnchantments", "enchantments", "stored_enchantments"]) {
+      const v = nbt[key];
+      if (!v) continue;
+      if (Array.isArray(v)) {
+        if (hasEntry(v)) return true;
+      } else if (typeof v === "object") {
+        if (v.__snbt === "typed_array") {
+          if (hasEntry(v.value)) return true;
+        } else if (Object.keys(v).length) {
+          if (!Array.isArray(v.value) || hasEntry(v.value)) return true;
+        }
+      }
+    }
+    for (const key of ["minecraft:enchantments", "minecraft:stored_enchantments"]) {
+      const c = nbt[key];
+      if (!c || typeof c !== "object") continue;
+      if (Array.isArray(c)) {
+        if (hasEntry(c)) return true;
+      } else if (c.levels && typeof c.levels === "object" && Object.keys(c.levels).length) {
+        return true;
+      } else if (c.show_in_tooltip !== undefined || Object.keys(c).some((k) => k !== "levels")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 仅包含影响图标外观的 NBT 字段，作为渲染缓存 key（Name/Lore 等不影响缓存的字段忽略）
+  function iconNbtSignature(nbt) {
+    if (!nbt || typeof nbt !== "object") return "";
+    const parts = [];
+    const push = (label, val) => {
+      if (val !== undefined && val !== null && val !== "") parts.push(`${label}=${val}`);
+    };
+    push("potion", nbtPotionRef(nbt));
+    push("custom", nbtNum(nbt.CustomPotionColor ?? nbt.custom_potion_color));
+    const displayColor = nbt.display && typeof nbt.display === "object" ? nbtNum(nbt.display.color) : null;
+    push("color", displayColor);
+    push("tagColor", nbtNum(nbt.color));
+    if (nbt.EntityTag && typeof nbt.EntityTag === "object" && typeof nbt.EntityTag.id === "string") {
+      push("entity", nbt.EntityTag.id);
+    }
+    if (typeof nbt.gem === "string" && nbt.gem.trim()) push("gem", nbt.gem.trim().toLowerCase());
+    if (typeof nbt.woodType === "string" && nbt.woodType) push("wood", nbt.woodType.toLowerCase());
+    if (hasEnchantments(nbt)) parts.push("ench=1");
+    return parts.join("&");
+  }
+
+  // 给已有图标叠加附魔紫光（source-atop 只覆盖已有像素，不污染透明背景）
+  async function applyGlint(url) {
+    if (!url || typeof document === "undefined") return url;
+    const img = await new Promise((resolve) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => resolve(null);
+      im.src = url;
+    });
+    if (!img) return url;
+    const w = img.naturalWidth || img.width || RENDER_SIZE;
+    const h = img.naturalHeight || img.height || RENDER_SIZE;
+    try {
+      const cv = document.createElement("canvas");
+      cv.width = w;
+      cv.height = h;
+      const c = cv.getContext && cv.getContext("2d");
+      if (!c) return url;
+      c.imageSmoothingEnabled = false;
+      c.drawImage(img, 0, 0, w, h);
+      c.globalCompositeOperation = "source-atop";
+      if (typeof c.createLinearGradient === "function") {
+        const g = c.createLinearGradient(0, 0, w, h);
+        g.addColorStop(0, "rgba(140, 70, 255, 0.26)");
+        g.addColorStop(0.32, "rgba(215, 150, 255, 0.42)");
+        g.addColorStop(0.5, "rgba(120, 55, 230, 0.20)");
+        g.addColorStop(0.72, "rgba(190, 120, 255, 0.36)");
+        g.addColorStop(1, "rgba(130, 60, 240, 0.24)");
+        c.fillStyle = g;
+      } else {
+        c.fillStyle = "rgba(180, 110, 255, 0.3)";
+      }
+      c.fillRect(0, 0, w, h);
+      c.globalCompositeOperation = "source-over";
+      return cv.toDataURL("image/png");
+    } catch (error) {
+      return url;
+    }
+  }
+
+  // 原版染料色（DyeColor 的 RGB），用于 Supplementaries 各色旗帜的布料染色
+  const DYE_COLORS = {
+    white: [249, 255, 254], orange: [249, 128, 29], magenta: [199, 78, 189], light_blue: [58, 179, 218],
+    yellow: [254, 216, 61], lime: [128, 199, 31], pink: [243, 139, 170], gray: [71, 79, 82],
+    light_gray: [157, 157, 151], cyan: [22, 156, 156], purple: [137, 50, 184], blue: [60, 68, 170],
+    brown: [131, 84, 50], green: [94, 124, 22], red: [176, 46, 38], black: [29, 29, 33],
+  };
+
+  // Supplementaries 的罐子 / 笼子 / 旗帜物品模型都是 builtin/entity，由 BEWLR 渲染方块模型：
+  // - 罐子：方块模型 jar_model（玻璃罐身 + 木塞）
+  // - 笼子：方块模型 block/cage
+  // - 旗帜：block/flag 的旗杆 + 按物品颜色染色的旗帜布面（entity/banner/flags/base）
+  async function buildSupplementariesItemModel(name, res) {
+    if (typeof res.modelData !== "function") return null;
+    const itemData = await res.modelData("supplementaries", `item/${name}`);
+    const itemGui = itemData && itemData.found && itemData.display && itemData.display.gui;
+    if (name === "jar" || name === "cage") {
+      const data = await res.modelData("supplementaries", name === "jar" ? "block/jar_model" : "block/cage");
+      if (!data || !data.found || !Array.isArray(data.elements) || !data.elements.length) return null;
+      const model = interpretModel({ ...data, display: itemGui ? { gui: itemGui } : data.display });
+      return model ? { model } : null;
+    }
+    const flagMatch = /^flag_([a-z_]+)$/.exec(name);
+    if (flagMatch) {
+      const color = DYE_COLORS[flagMatch[1]] || DYE_COLORS.white;
+      const pole = await res.modelData("supplementaries", "block/flag");
+      if (!pole || !pole.found || !Array.isArray(pole.elements) || !pole.elements.length) return null;
+      const cloth = {
+        from: [9, 5, 7.9],
+        to: [22, 15, 8.1],
+        faces: {
+          north: { uv: [0, 0, 12, 16], texture: "#flag", tintindex: 0 },
+          south: { uv: [0, 0, 12, 16], texture: "#flag", tintindex: 0 },
+        },
+      };
+      const model = interpretModel({
+        found: true,
+        builtin: "",
+        elements: [...pole.elements, cloth],
+        textures: { ...(pole.textures || {}), flag: "supplementaries:entity/banner/flags/base" },
+        textureSize: [16, 16],
+        display: itemGui ? { gui: itemGui } : pole.display,
+        tints: { 0: color },
+      });
+      return model ? { model } : null;
+    }
+    return null;
+  }
+
+  async function draw(itemId, nbt = null) {
     const res = root.MCResources;
     if (!res || !res.modelData) return null;
     if (typeof document === "undefined") return null;
@@ -924,13 +1589,37 @@
     const colon = itemId.indexOf(":");
     const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
     const name = colon >= 0 ? itemId.slice(colon + 1) : itemId;
+    const glint = hasEnchantments(nbt);
+    const finish = async (url) => {
+      if (!url) return null;
+      return glint ? applyGlint(url) : url;
+    };
 
     // 原版头颅由实体模型渲染（builtin/entity + particle: soul_sand），单独还原头盒
     if (ns === "minecraft" && SKULL_MODELS[name]) {
       const skull = await buildSkullModel(name, res);
       if (skull) {
         const url = await renderQuads(skull.quads, skull.model, res);
-        if (url) return url;
+        if (url) return finish(url);
+      }
+    }
+    // 原版盾牌（builtin/entity）还原 ShieldModel 的盾面 + 握把几何
+    if (ns === "minecraft" && name === "shield") {
+      const shield = await buildShieldModel(res);
+      if (shield) {
+        const url = await renderQuads(shield.quads, shield.model, res);
+        if (url) return finish(url);
+      }
+    }
+    // Supplementaries 罐子/笼子/旗帜（builtin/entity）还原其方块模型/BEWLR 几何
+    if (ns === "supplementaries") {
+      const built = await buildSupplementariesItemModel(name, res);
+      if (built) {
+        built.model.__id = itemId;
+        const quads = buildStandardQuads(built.model);
+        applyItemTints(built.model, quads, itemId, res, nbt);
+        const url = await renderQuads(quads, built.model, res);
+        if (url) return finish(url);
       }
     }
 
@@ -938,8 +1627,14 @@
     let objBuilt = null;
     let itemGui = null;
     let entityItem = false;
-    for (const dir of ["item", "block"]) {
-      const data = await res.modelData(ns, `${dir}/${name}`);
+    // NBT 指定模型的物品（如 Apotheosis 宝石的 gem 字段）优先读取对应模型，再回退普通 item/block 模型
+    const modelCandidates = [];
+    const modelOverride = typeof res.itemModelOverride === "function" ? res.itemModelOverride(itemId, nbt) : null;
+    if (modelOverride) modelCandidates.push({ dir: "item", ns: modelOverride.ns, path: modelOverride.path });
+    for (const dir of ["item", "block"]) modelCandidates.push({ dir, ns, path: `${dir}/${name}` });
+    for (const candidate of modelCandidates) {
+      const dir = candidate.dir;
+      const data = await res.modelData(candidate.ns, candidate.path);
       // builtin/entity 的物品模型没有可渲染的 elements，真实几何体在 geo.json 里
       if (dir === "item" && data.found) {
         const builtin = String(data.builtin || "");
@@ -963,7 +1658,7 @@
       }
       // 精妙存储木桶（loader: sophisticatedstorage:barrel / limited_barrel）
       if (!model && data.found && (data.loader === "sophisticatedstorage:barrel" || data.loader === "sophisticatedstorage:limited_barrel")) {
-        const built = await buildBarrelModel(ns, data, res);
+        const built = await buildBarrelModel(ns, data, res, nbt);
         if (built) {
           objBuilt = built;
           model = built.model;
@@ -978,17 +1673,39 @@
         }
       }
       if (model) break;
-      // 物品自身的模型存在（如 item/generated / item/handheld）却不是几何体时，
-      // 按游戏规则它就是平面图标，不能再拿同名 block 模型去画 3D
-      // （否则 minecraft:cake / torch / lantern 这类会被误画成方块模型）
-      if (dir === "item" && data.found && !entityItem && data.loader !== "sophisticatedbackpacks:backpack" && data.loader !== "forge:composite" && data.loader !== "sophisticatedstorage:barrel" && data.loader !== "sophisticatedstorage:limited_barrel" && data.loader !== "forge:obj") break;
+      // 物品自身的模型存在（builtin/entity、item/generated、item/handheld 等）时，按游戏规则
+      // 它就是物品的最终模型，不能再拿同名 block 模型去画 3D：
+      // builtin/entity 的方块模型往往是无关方块（如 cataclysm 祭坛的黑石底座），
+      // item/generated 的方块模型则会误画蛋糕/火把/灯笼。自定义 loader 失败时才继续看 block。
+      if (dir === "item" && data.found) {
+        const loader = String(data.loader || "");
+        if (loader && loader !== "sophisticatedbackpacks:backpack" && loader !== "forge:composite"
+          && loader !== "sophisticatedstorage:barrel" && loader !== "sophisticatedstorage:limited_barrel"
+          && loader !== "forge:obj" && loader !== "forge:item_layers") {
+          // 没有静态几何/贴图可用的特殊 loader（如 bloodmagic:loader_holding 是代码生成的书模型），
+          // 不硬造近似几何：记录诊断后交给平面贴图路径
+          diagnostics.unsupportedLoaders.add(loader);
+        }
+        if (entityItem) break;
+        if (loader !== "sophisticatedbackpacks:backpack" && loader !== "forge:composite" && loader !== "sophisticatedstorage:barrel" && loader !== "sophisticatedstorage:limited_barrel" && loader !== "forge:obj") break;
+      }
     }
 
-    // GeckoLib 动态模型：优先用 geo.json 渲染；失败（没 geo / 没贴图）再退回普通模型路径
-    if (entityItem && typeof res.geoData === "function") {
+    // GeckoLib / Bedrock 动态模型：builtin/entity 物品，以及模型本身是生成平面图标、
+    // 但模组提供了同名 geo 的物品（如 mowziesmobs 的面具/护手，游戏内实际由自定义渲染器画 3D）
+    if ((entityItem || !model) && typeof res.geoData === "function") {
       let geo = await res.geoData(ns, name);
       let geoName = name;
       let geoOptions = null;
+      // 模组物品名与 geo 文件名不一致的显式别名（如 Ars Nouveau 的剑/盾/法术弓）
+      if (!geo || !geo.found) {
+        const alias = GEO_ALIASES[`${ns}:${name}`];
+        if (alias) {
+          geo = await res.geoData(ns, alias.geo);
+          geoName = alias.geo;
+          if (geo && geo.found) geoOptions = { texKeys: alias.texKeys };
+        }
+      }
       // Ars Nouveau 各等级法术书共用 spellbook_closed.geo.json，骨骼 tier1/2/3 区分等级
       if ((!geo || !geo.found) && ns === "ars_nouveau" && /_spell_book$/i.test(name)) {
         geo = await res.geoData(ns, "spellbook_closed");
@@ -1004,39 +1721,40 @@
         const built = buildGeoModel(geo, geoName, ns, res, itemGui, geoOptions);
         if (built && built.quads.length) {
           const url = await renderQuads(built.quads, built.model, res);
-          if (url) return url;
+          if (url) return finish(url);
         }
       }
     }
 
-    // builtin/entity 且无 geo 的物品：若同名方块模型带几何（床、部分箱子等），回退渲染它
-    if (!model && entityItem) {
-      const blockData = await res.modelData(ns, `block/${name}`);
-      const blockModel = blockData && blockData.found ? interpretModel(blockData) : null;
-      if (blockModel) {
-        if (itemGui) {
-          if (Array.isArray(itemGui.rotation)) blockModel.rotation = itemGui.rotation;
-          if (Array.isArray(itemGui.scale)) blockModel.guiScale = itemGui.scale;
-        }
-        model = blockModel;
-      }
-    }
+    // builtin/entity 不再回退同名方块模型：床/祭坛/头颅等 BEWLR 物品与同名方块
+    // 往往毫无关系（如 cataclysm 祭坛会错画成紫水晶块），无对应模型时交给平面/占位路径。
 
     if (model) {
+      model.__id = itemId;
       const quads = objBuilt ? objBuilt.quads : buildStandardQuads(model);
-      return renderQuads(quads, model, res);
+      applyItemTints(model, quads, itemId, res, nbt);
+      return finish(await renderQuads(quads, model, res));
     }
 
-    // item/generated 多图层物品（layer0/layer1… 如 l2hostility:cursed）叠加合成
-    if (typeof res.itemLayers === "function") {
-      const layers = await res.itemLayers(itemId);
-      if (Array.isArray(layers) && layers.length > 1) {
+    // item/generated / forge:item_layers 多图层物品（layer0 在下、layer1 在上……）叠加合成并染色；
+    // 单层但需要染色/附魔光效的平面物品也在这里出图，覆盖平面阶段的猜图结果
+    if (typeof res.itemLayerSpecs === "function") {
+      const specs = await res.itemLayerSpecs(itemId, nbt);
+      if (Array.isArray(specs) && specs.length) {
+        const tintCache = new Map();
         const imgs = [];
-        for (const layer of layers) {
-          const img = await loadImage(res, res.resolveKey(layer));
-          if (img) imgs.push(img);
+        let tinted = false;
+        for (const spec of specs) {
+          if (!spec || !spec.key) continue;
+          let img = await loadImage(res, res.resolveKey(spec.key));
+          if (!img) continue;
+          if (spec.tint) {
+            img = tintedImage(img, spec.tint, tintCache);
+            tinted = true;
+          }
+          imgs.push(img);
         }
-        if (imgs.length > 1) {
+        if (imgs.length > 1 || (imgs.length === 1 && (tinted || glint))) {
           const canvas = document.createElement("canvas");
           canvas.width = Math.max(...imgs.map((img) => img.width || 16)) || 16;
           canvas.height = Math.max(...imgs.map((img) => img.height || 16)) || 16;
@@ -1044,7 +1762,8 @@
           if (ctx) {
             ctx.imageSmoothingEnabled = false;
             for (const img of imgs) ctx.drawImage(img, 0, 0);
-            return canvas.toDataURL("image/png");
+            const out = canvas.toDataURL("image/png");
+            return glint ? applyGlint(out) : out;
           }
         }
       }
@@ -1053,20 +1772,28 @@
   }
 
   /**
-   * 渲染物品的 3D 图标，返回 data URL；平面物品或无法渲染时返回 null
+   * 渲染物品的 3D / 染色 / 附魔图标，返回 data URL；平面物品或无法渲染时返回 null。
+   * nbt 可选（任务/奖励物品的 tag 解析结果），用于药水颜色、皮革染色、附魔光效以及木桶木种等变体。
    */
-  function render(itemId) {
+  function render(itemId, nbt = null) {
     const id = String(itemId || "").trim();
     if (!id) return Promise.resolve(null);
-    if (cache.has(id)) return cache.get(id);
-    const task = draw(id).catch(() => null);
-    cache.set(id, task);
+    const sig = iconNbtSignature(nbt);
+    const key = sig ? `${id}\u0001${sig}` : id;
+    if (cache.has(key)) return cache.get(key);
+    const task = draw(id, nbt).catch(() => null);
+    cache.set(key, task);
     return task;
   }
 
   function reset() {
     cache.clear();
+    for (const set of Object.values(diagnostics)) set.clear();
   }
 
-  root.MCModel3D = { render, reset };
+  root.MCModel3D = {
+    render, reset, diagnostics, hasEnchantments,
+    // 供离线单测模型解析细节（浏览器运行时不依赖）
+    internals: { interpretModel, buildStandardQuads, computeUvBase, resolveTextureRef, parseObj, autoFaceUv, makeCrossElements, iconNbtSignature, hasEnchantments },
+  };
 })(typeof window !== "undefined" ? window : globalThis);

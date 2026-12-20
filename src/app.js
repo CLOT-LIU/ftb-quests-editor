@@ -66,7 +66,7 @@
   /* ================= 初始化 ================= */
   function init() {
     [
-      "packTitle", "packSubtitle", "textureBadge", "openFolderBtn", "openPackBtn", "refreshBtn", "fileInput", "sampleBtn", "saveCurrentBtn",
+      "packTitle", "packSubtitle", "textureBadge", "diagnosticsBtn", "openFolderBtn", "openPackBtn", "refreshBtn", "fileInput", "sampleBtn", "saveCurrentBtn",
       "assetHint", "assetHintBtn",
       "saveAllBtn", "downloadCurrentBtn", "chapterCount", "chapterSearch", "chapterList", "stats",
       "chapterTitle", "chapterSub", "fitBtn", "zoomOutBtn", "zoomLabel", "zoomInBtn",
@@ -140,6 +140,7 @@
       if (tag === "input" || tag === "textarea") return;
       event.preventDefault();
     });
+    el.diagnosticsBtn.addEventListener("click", openDiagnosticsPanel);
     el.openFolderBtn.addEventListener("click", openFolder);
     el.openPackBtn.addEventListener("click", openPack);
     el.refreshBtn.addEventListener("click", (event) => refresh(event.shiftKey));
@@ -436,6 +437,7 @@
     state.selectedQuestId = null;
     state.selectedQuestIds.clear();
     indexProject();
+    await preloadAdvancementIconsFromFiles();
 
     // 刷新后按 id 找回原章节和原选中任务；章节被删掉了就退回首章
     let keptView = false;
@@ -554,6 +556,40 @@
     return null;
   }
 
+  // 收集任务书里所有 advancement 任务引用的进度 id
+  function collectAdvancementIds(value, out, seen) {
+    if (!value || typeof value !== "object" || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const child of value) collectAdvancementIds(child, out, seen);
+      return;
+    }
+    const type = String(value.type || "").toLowerCase().replace(/^ftbquests:/, "");
+    if (type === "advancement" && typeof value.advancement === "string" && value.advancement.trim()) {
+      out.add(value.advancement.trim());
+    }
+    for (const [key, child] of Object.entries(value)) {
+      // 跳过挂到解析数据上的文档句柄/反向引用（如 chapter.__file），避免循环递归
+      if (key.startsWith("__") || key === "handle") continue;
+      if (child && typeof child === "object") collectAdvancementIds(child, out, seen);
+    }
+  }
+
+  // 渲染前批量读取进度 JSON 的 display.icon，供同步取图标；没有索引到进度时快速跳过
+  async function preloadAdvancementIconsFromFiles() {
+    const res = window.MCResources;
+    if (!res || typeof res.preloadAdvancementIcons !== "function") return;
+    const ids = new Set();
+    const seen = new WeakSet();
+    for (const file of state.files.values()) collectAdvancementIds(file.data, ids, seen);
+    if (!ids.size) return;
+    try {
+      await res.preloadAdvancementIcons([...ids]);
+    } catch (error) {
+      // 读取失败时 advancementIconEntry 返回 null，图标回退任务类型默认值
+    }
+  }
+
   function byNumber(a, b) {
     return SNBT.asNumber(a, 0) - SNBT.asNumber(b, 0);
   }
@@ -645,7 +681,8 @@
 
     const iconBox = document.createElement("div");
     iconBox.className = "chapterIcon";
-    iconBox.appendChild(createIconInner(chapterIconId(chapter), 18));
+    const chapterIcon = chapterIconEntry(chapter);
+    iconBox.appendChild(createIconInner(chapterIcon.id, 18, chapterIcon.nbt));
 
     const name = document.createElement("span");
     name.className = "chapterName";
@@ -812,7 +849,8 @@
     const res = window.MCResources;
     const ref = res ? res.parseRef(image.image) : null;
     const rawKey = ref ? res.key(ref.ns, ref.path) : "";
-    const resKey = rawKey ? res.resolveKey(rawKey) : "";
+    // 装饰图允许整合包迁移遗留的旧命名空间（如 rad2: -> rad3:），物品贴图不走这个兜底
+    const resKey = rawKey ? (typeof res.resolveLegacyKey === "function" ? res.resolveLegacyKey(rawKey) : res.resolveKey(rawKey)) : "";
 
     // 1. 优先本地整合包纹理
     if (resKey && res.has(resKey)) {
@@ -898,20 +936,21 @@
     iconWrap.style.top = `${cy}px`;
     iconWrap.style.width = `${diameter}px`;
     iconWrap.style.height = `${diameter}px`;
-    const rawIcon = isLink
-      ? resolveItemIds(quest.icon)[0] || (target ? questIconId(target.quest) : "")
-      : questIconId(quest);
+    const iconEntry = isLink
+      ? (resolveItemEntries(quest.icon)[0] || (target ? questIconEntries(target.quest)[0] : null))
+      : questIconEntries(quest)[0];
+    const rawIcon = iconEntry ? iconEntry.id : "";
     const iconPx = Math.max(14, Math.round(diameter * CFG.ICON_SCALE));
     iconWrap.dataset.icon = rawIcon;
-    iconWrap.appendChild(createIconInner(rawIcon, iconPx));
+    iconWrap.appendChild(createIconInner(rawIcon, iconPx, iconEntry ? iconEntry.nbt : null));
     if (isLink) iconWrap.classList.add("linkIcon");
     el.nodesLayer.appendChild(iconWrap);
 
     // 多个任务条件时轮流显示各自物品图标（显式 icon 的任务不轮播）
     if (!isLink) {
-      const iconIds = questIconIds(quest);
-      if (iconIds.length > 1) {
-        iconRotators.set(quest.id, { iconWrap, ids: iconIds, index: 0, px: iconPx });
+      const entries = questIconEntries(quest);
+      if (entries.length > 1) {
+        iconRotators.set(quest.id, { iconWrap, entries, index: 0, px: iconPx });
         ensureIconRotation();
       }
     }
@@ -1648,7 +1687,8 @@
     if (tasks.length) {
       box.appendChild(tooltipSection("任务"));
       for (const task of tasks) {
-        box.appendChild(tooltipRow(entryIconId(task), taskText(task), ""));
+        const icon = entryIconContext(task);
+        box.appendChild(tooltipRow(icon.id, taskText(task), "", icon.nbt));
       }
     }
 
@@ -1656,7 +1696,8 @@
     if (rewards.length) {
       box.appendChild(tooltipSection("奖励"));
       for (const reward of rewards) {
-        box.appendChild(tooltipRow(entryIconId(reward), rewardText(reward), ""));
+        const icon = entryIconContext(reward);
+        box.appendChild(tooltipRow(icon.id, rewardText(reward), "", icon.nbt));
       }
     }
 
@@ -1811,7 +1852,9 @@
 
     const res = window.MCResources;
     const ref = res ? res.parseRef(part.ref) : null;
-    const texKey = ref ? res.resolveKey(res.key(ref.ns, ref.path)) : "";
+    const texKey = ref
+      ? (typeof res.resolveLegacyKey === "function" ? res.resolveLegacyKey(res.key(ref.ns, ref.path)) : res.resolveKey(res.key(ref.ns, ref.path)))
+      : "";
     if (!texKey || !res.has(texKey)) {
       box.classList.add("missing");
       return box;
@@ -1871,12 +1914,12 @@
     return div;
   }
 
-  function tooltipRow(iconId, text, extra) {
+  function tooltipRow(iconId, text, extra, nbt = null) {
     const row = document.createElement("div");
     row.className = "ttRow";
     const iconBox = document.createElement("span");
     iconBox.className = "ttIconBox";
-    iconBox.appendChild(createIconInner(iconId, 16));
+    iconBox.appendChild(createIconInner(iconId, 16, nbt));
     const label = document.createElement("span");
     label.innerHTML = parseMc(text);
     row.append(iconBox, label);
@@ -2051,7 +2094,8 @@
         row.className = "entryRow";
         const iconBox = document.createElement("div");
         iconBox.className = "entryIcon";
-        iconBox.appendChild(createIconInner(entryIconId(entry), 20));
+        const entryIcon = entryIconContext(entry);
+        iconBox.appendChild(createIconInner(entryIcon.id, 20, entryIcon.nbt));
         const text = document.createElement("div");
         text.className = "entryText";
         text.innerHTML = parseMc(kind === "task" ? taskText(entry) : rewardText(entry));
@@ -2094,6 +2138,52 @@
     body.className = "panelBody";
     panel.append(head, body);
     return { panel, body };
+  }
+
+  // 图标渲染诊断面板：汇总缺失贴图、未命中染色、模型/资源警告与降级占位图标
+  function openDiagnosticsPanel() {
+    const res = window.MCResources;
+    const models = window.MCModel3D;
+    if (el.inspectorTarget) el.inspectorTarget.textContent = "图标诊断";
+    if (!el.inspectorContent) return;
+    el.inspectorContent.textContent = "";
+    const { panel, body } = makePanel("图标渲染诊断");
+    const addSection = (title, items, emptyText) => {
+      const sec = document.createElement("div");
+      sec.className = "diagSection";
+      const head = document.createElement("div");
+      head.className = "diagTitle";
+      head.textContent = `${title}（${items.length}）`;
+      const list = document.createElement("div");
+      list.className = "diagList";
+      if (!items.length) {
+        list.textContent = emptyText || "无";
+      } else {
+        const shown = items.slice(0, 60);
+        list.textContent = shown.join("、") + (items.length > shown.length ? ` 等，共 ${items.length} 项` : "");
+      }
+      sec.append(head, list);
+      body.appendChild(sec);
+    };
+    addSection("最终降级为字母占位", [...missingIcons], "无");
+    addSection("平面贴图未找到（可能已由 3D 接管）", [...failedIcons], "无");
+    addSection("缺失纹理", res ? [...res.missingTextures] : [], "无");
+    addSection("贴图多义 / 未知药水色", res ? [...res.modelWarnings] : [], "无");
+    addSection("未命中染色规则", res ? [...res.untintedItems] : [], "无");
+    if (models && models.diagnostics) {
+      const d = models.diagnostics;
+      addSection("未支持的内置父模型", [...d.unsupportedBuiltins], "无");
+      addSection("未支持的自定义 loader", [...d.unsupportedLoaders], "无");
+      addSection("Geo 模型问题", [...d.geoIssues], "无");
+      addSection("OBJ 模型问题", [...d.objIssues], "无");
+      addSection("UV 越界", [...d.uvOutOfRange], "无");
+      addSection("3D 渲染缺失纹理", [...d.missingTextures], "无");
+    }
+    const hint = document.createElement("div");
+    hint.className = "diagHint";
+    hint.textContent = "模型/3D 诊断只基于本次会话实际渲染过的图标；在画布中悬停或滚动查看图标后信息会更新。";
+    body.appendChild(hint);
+    el.inspectorContent.appendChild(panel);
   }
 
   function field(labelText, control) {
@@ -2417,6 +2507,7 @@
 
   /* ================= 物品图标与名称 ================= */
   const failedIcons = new Set();
+  const missingIcons = new Set();   // 最终仍显示字母占位的物品（供诊断面板）
 
   function normalizeItemId(value) {
     if (!value) return "";
@@ -2426,6 +2517,35 @@
       if (value.item) return normalizeItemId(value.item);
     }
     return "";
+  }
+
+  // 把 SNBT 解析结果（{__snbt:"number", value} / typed_array）转成普通 JS 值，供图标 NBT 变体判断
+  function plainNbt(node, depth = 0) {
+    if (node == null || depth > 8 || typeof node !== "object") return node;
+    if (Array.isArray(node)) return node.map((v) => plainNbt(v, depth + 1));
+    if (node.__snbt === "number") {
+      const n = Number(node.value);
+      return Number.isFinite(n) ? n : 0;
+    }
+    if (node.__snbt === "typed_array") {
+      const out = { type: node.type };
+      if (Array.isArray(node.value)) out.value = node.value.map((v) => plainNbt(v, depth + 1));
+      return out;
+    }
+    const out = {};
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "__snbt") continue;
+      out[key] = plainNbt(value, depth + 1);
+    }
+    return out;
+  }
+
+  // 物品堆叠的 NBT（tag 或 1.20.5+ components）；没有则返回 null
+  function itemNbt(value) {
+    if (!value || typeof value !== "object") return null;
+    const raw = value.tag && typeof value.tag === "object" ? value.tag
+      : value.components && typeof value.components === "object" ? value.components : null;
+    return raw ? plainNbt(raw) : null;
   }
 
   function textureUrls(id) {
@@ -2455,51 +2575,86 @@
     return [res.key(ns, `item/${name}`), res.key(ns, `block/${name}`)];
   }
 
-  function createIconInner(id, px) {
+  function createIconInner(id, px, nbt = null) {
     const raw = normalizeItemId(id);
     const box = document.createElement("div");
-    box.style.cssText = `width:${px}px;height:${px}px;display:flex;align-items:center;justify-content:center;flex:0 0 auto;`;
-    fillPlaneIcon(box, raw, px);
-    enhanceWith3d(box, raw);
+    box.style.cssText = `position:relative;width:${px}px;height:${px}px;display:flex;align-items:center;justify-content:center;flex:0 0 auto;`;
+    // 带附魔 NBT 的图标在图片加载完成后叠加流动的附魔光效动画
+    const models = window.MCModel3D;
+    if (nbt && models && typeof models.hasEnchantments === "function" && models.hasEnchantments(nbt)) {
+      box.dataset.enchanted = "1";
+    }
+    fillPlaneIcon(box, raw, px, nbt);
+    enhanceWith3d(box, raw, nbt);
     return box;
   }
 
-  // 方块和带几何体的物品按模型画 3D 视图，替换掉平面贴图
-  function enhanceWith3d(box, id) {
+  // 给带附魔图标的容器加一层按图标像素裁剪的流光动画（不影响透明区域）
+  function setIconGlint(box, url) {
+    if (!box || box.dataset.enchanted !== "1" || !url) return;
+    const old = box.querySelector(".iconGlint");
+    if (old) old.remove();
+    const glint = document.createElement("div");
+    glint.className = "iconGlint";
+    glint.setAttribute("aria-hidden", "true");
+    const mask = `url("${url}")`;
+    glint.style.maskImage = mask;
+    glint.style.webkitMaskImage = mask;
+    glint.style.maskSize = "contain";
+    glint.style.webkitMaskSize = "contain";
+    glint.style.maskRepeat = "no-repeat";
+    glint.style.webkitMaskRepeat = "no-repeat";
+    glint.style.maskPosition = "center";
+    glint.style.webkitMaskPosition = "center";
+    box.appendChild(glint);
+  }
+
+  // 方块和带几何体的物品按模型画 3D 视图，替换掉平面贴图；nbt 用于药水色/附魔光效等变体
+  function enhanceWith3d(box, id, nbt = null) {
     const models = window.MCModel3D;
     if (!models || !id || !window.MCResources) return;
     // 直接贴图 key（含斜杠）不是物品模型，跳过 3D 渲染
     if (normalizeItemId(id).includes("/")) return;
-    models.render(id).then((url) => {
+    models.render(id, nbt).then((url) => {
       if (!url || !box.isConnected) return;
       const img = document.createElement("img");
       img.style.cssText = "width:100%;height:100%;object-fit:contain;image-rendering:pixelated;";
       img.src = url;
       box.dataset.icon3d = "1";
       box.replaceChildren(img);
+      setIconGlint(box, url);
+      missingIcons.delete(id);
     }).catch(() => {});
   }
 
-  function fillPlaneIcon(box, raw, px) {
+  function fillPlaneIcon(box, raw, px, nbt = null) {
     if (!raw || failedIcons.has(raw)) {
       box.appendChild(fallbackIcon(raw, px));
       return;
     }
 
     // 候选顺序：本地整合包纹理 -> 原版在线材质 -> 物品模型解析出的实际纹理
+    // 有 NBT 专用模型的物品（如 Apotheosis 宝石）跳过通用贴图，直接按模型贴图渲染
     const res = window.MCResources;
     const candidates = [];
-    if (res) {
+    const hasNbtModel = !!(res && nbt && typeof res.itemModelOverride === "function" && res.itemModelOverride(raw, nbt));
+    if (res && !hasNbtModel) {
       for (const k of localTextureKeys(raw)) {
         const resolved = res.resolveKey(k);
         if (res.has(resolved)) candidates.push({ local: resolved });
       }
     }
-    for (const url of textureUrls(raw)) candidates.push({ remote: url });
+    if (!hasNbtModel) {
+      for (const url of textureUrls(raw)) candidates.push({ remote: url });
+    }
 
     const img = document.createElement("img");
     img.style.cssText = "width:100%;height:100%;object-fit:contain;image-rendering:pixelated;";
     img.decoding = "async";
+    img.onload = () => {
+      // 平面贴图路径也支持附魔流光；已被 3D 图标替换的旧节点不再叠加
+      if (box.contains(img)) setIconGlint(box, img.src);
+    };
 
     let cursor = 0;
     let triedModel = false;
@@ -2519,7 +2674,7 @@
     const tryModel = () => {
       if (triedModel || !res) { giveUp(); return; }
       triedModel = true;
-      res.itemTexture(raw).then((modelKey) => {
+      res.itemTexture(raw, nbt).then((modelKey) => {
         if (!box.isConnected) return;
         if (modelKey && res.has(modelKey)) {
           candidates.push({ local: modelKey });
@@ -2575,14 +2730,22 @@
     div.style.background = colorFor(id);
     div.style.fontSize = `${Math.max(8, Math.round(px * 0.5))}px`;
     div.textContent = shortLabel(id);
+    // 明确标记“贴图缺失”占位（右下角小叹号，配合诊断面板）
+    div.dataset.missing = "1";
+    div.title = `缺少贴图：${id}`;
+    missingIcons.add(id);
     return div;
   }
 
+  function chapterIconEntry(chapter) {
+    const own = resolveItemEntries(chapter.icon);
+    if (own.length) return own[0];
+    const task = (chapter.quests || []).find((quest) => questIconEntries(quest).length);
+    return task ? questIconEntries(task)[0] : { id: "", nbt: null };
+  }
+
   function chapterIconId(chapter) {
-    const icon = resolveItemIds(chapter.icon)[0] || normalizeItemId(chapter.icon);
-    if (icon) return icon;
-    const task = (chapter.quests || []).find((quest) => questIconId(quest));
-    return task ? questIconId(task) : "";
+    return chapterIconEntry(chapter).id || "";
   }
 
   // 对齐官方 FTB Quests 2001.4.22 的 TaskTypes 注册图标：任务无自定义 icon 时回退到第一个 task 类型的默认图标
@@ -2609,8 +2772,9 @@
 
   /* -------- Item Filters 过滤器展开（Tag Filter / OR Filter 等） -------- */
   // 任务物品可能是带 NBT 的 Item Filters 过滤器物品（itemfilters:tag / itemfilters:or），
-  // 返回它过滤出的真实物品 id 列表；不是过滤器或标签尚未索引时返回空数组。
-  function filterItemIds(value, depth = 0) {
+  // 返回它过滤出的真实物品条目（id + 子项 NBT，如带颜色的胶囊、带药水 NBT 的物品）；
+  // 不是过滤器或标签尚未索引时返回空数组。
+  function filterItemEntries(value, depth = 0) {
     if (!value || typeof value !== "object" || depth > 8) return [];
     const rawId = String(value.id || "");
     if (!rawId.startsWith("itemfilters:")) return [];
@@ -2618,15 +2782,19 @@
     const nbt = value.tag && typeof value.tag === "object" ? value.tag : null;
     if (!nbt) return [];
     const out = [];
-    const push = (id) => {
-      const text = String(id || "").trim();
-      if (text && !text.startsWith("itemfilters:") && !out.includes(text)) out.push(text);
+    const seen = new Set();
+    const push = (entry) => {
+      if (!entry || !entry.id) return;
+      const text = String(entry.id || "").trim();
+      if (!text || text.startsWith("itemfilters:") || seen.has(text)) return;
+      seen.add(text);
+      out.push({ id: text, nbt: entry.nbt || null });
     };
     if (kind === "tag") {
       if (!itemTagTable) return [];
       const tag = String(nbt.value ?? "").trim().replace(/^#/, "").toLowerCase();
       const list = tag ? itemTagTable[tag] : null;
-      return Array.isArray(list) ? list.slice() : [];
+      return Array.isArray(list) ? list.map((id) => ({ id, nbt: null })) : [];
     }
     if (kind === "or" || kind === "and") {
       const children = Array.isArray(nbt.items) ? nbt.items
@@ -2634,11 +2802,14 @@
           : Array.isArray(nbt.children) ? nbt.children : [];
       for (const child of children) {
         if (typeof child === "string") {
-          push(child);
+          push({ id: child, nbt: null });
         } else {
-          const nested = filterItemIds(child, depth + 1);
-          if (nested.length) for (const id of nested) push(id);
-          else push(normalizeItemId(child));
+          const nested = filterItemEntries(child, depth + 1);
+          if (nested.length) {
+            for (const entry of nested) push(entry);
+          } else {
+            push({ id: normalizeItemId(child), nbt: itemNbt(child) });
+          }
         }
         // AND 需要同时满足所有条件，无法列成全部匹配物品，只取第一个子项的结果
         if (kind === "and") break;
@@ -2646,6 +2817,10 @@
       return out;
     }
     return [];
+  }
+
+  function filterItemIds(value, depth = 0) {
+    return filterItemEntries(value, depth).map((entry) => entry.id);
   }
 
   // FTB Quests 的自定义图标（ftbquests:custom_icon）通过 NBT Icon 字段指定任意贴图路径：
@@ -2665,22 +2840,48 @@
     return path ? `${ns}:${path}` : "";
   }
 
-  // 物品条目最终用于显示 / 轮播的物品 id 列表：过滤器 / 自定义图标展开后可能有多个；普通物品就是自身
-  function resolveItemIds(value) {
+  // 物品条目最终用于显示 / 轮播的条目列表（id + 可选 NBT）：过滤器 / 自定义图标展开后可能有多个
+  function resolveItemEntries(value) {
     const custom = customIconId(value);
-    if (custom) return [custom];
-    const filtered = filterItemIds(value);
+    if (custom) return [{ id: custom, nbt: null }];
+    const filtered = filterItemEntries(value);
     if (filtered.length) return filtered;
     const raw = normalizeItemId(value);
-    return raw ? [raw] : [];
+    return raw ? [{ id: raw, nbt: itemNbt(value) }] : [];
+  }
+
+  function resolveItemIds(value) {
+    return resolveItemEntries(value).map((entry) => entry.id);
+  }
+
+  // 进度任务（advancement）在游戏内显示该进度 JSON 的 display.icon；
+  // 预加载后的图标由 MCResources.advancementIcon() 同步返回，取不到时回退任务类型默认图标
+  function advancementIconEntry(task) {
+    if (!task || typeof task !== "object" || taskShortType(task) !== "advancement") return null;
+    const res = window.MCResources;
+    if (!res || typeof res.advancementIcon !== "function") return null;
+    const advId = typeof task.advancement === "string" ? task.advancement.trim() : "";
+    if (!advId) return null;
+    const icon = res.advancementIcon(advId);
+    return icon && icon.id ? { id: icon.id, nbt: icon.nbt || null } : null;
+  }
+
+  function resolveTaskIconEntries(task) {
+    if (!task || typeof task !== "object") return [];
+    const direct = resolveItemEntries(task.item || task.icon);
+    if (direct.length) return direct;
+    const adv = advancementIconEntry(task);
+    return adv ? [adv] : [];
   }
 
   function questIconId(quest) {
-    const iconIds = resolveItemIds(quest.icon);
-    if (iconIds.length) return iconIds[0];
+    const entries = resolveItemEntries(quest.icon);
+    if (entries.length) return entries[0].id;
     const tasks = quest.tasks || [];
-    const withItem = tasks.find((entry) => normalizeItemId(entry.item));
-    if (withItem) return resolveItemIds(withItem.item)[0] || normalizeItemId(withItem.item);
+    for (const task of tasks) {
+      const taskEntries = resolveTaskIconEntries(task);
+      if (taskEntries.length) return taskEntries[0].id;
+    }
     for (const task of tasks) {
       const def = TASK_DEFAULT_ICONS[taskShortType(task)] || typeIconRef(task.type);
       if (def) return def;
@@ -2688,26 +2889,32 @@
     return "";
   }
 
-  // 任务节点要显示的图标列表：显式 icon 优先且不轮播；
-  // 否则按 FTB 的行为收集所有条件物品，多个时在节点上轮流显示。
-  function questIconIds(quest) {
-    const own = resolveItemIds(quest.icon);
+  // 任务节点要显示的图标条目列表：显式 icon 优先且不轮播；
+  // 否则按 FTB 的行为收集所有条件图标（物品或进度显示图标），多个时在节点上轮流显示。
+  function questIconEntries(quest) {
+    const own = resolveItemEntries(quest.icon);
     if (own.length) return [own[0]];
-    const ids = [];
-    const push = (value) => {
-      const id = normalizeItemId(value);
-      if (id && !ids.includes(id)) ids.push(id);
+    const entries = [];
+    const seen = new Set();
+    const push = (entry) => {
+      if (!entry || !entry.id || seen.has(entry.id)) return;
+      seen.add(entry.id);
+      entries.push(entry);
     };
     for (const task of quest.tasks || []) {
-      for (const itemId of resolveItemIds(task.item || task.icon)) push(itemId);
+      for (const entry of resolveTaskIconEntries(task)) push(entry);
     }
-    if (!ids.length) {
+    if (!entries.length) {
       for (const task of quest.tasks || []) {
         const def = TASK_DEFAULT_ICONS[taskShortType(task)] || typeIconRef(task.type);
-        if (def) { push(def); break; }
+        if (def) { push({ id: def, nbt: null }); break; }
       }
     }
-    return ids;
+    return entries;
+  }
+
+  function questIconIds(quest) {
+    return questIconEntries(quest).map((entry) => entry.id);
   }
 
   /* -------- 多任务条件的节点图标轮播（对齐 FTB：1 秒切换一次） -------- */
@@ -2732,24 +2939,32 @@
         continue;
       }
       alive++;
-      rotator.index = (rotator.index + 1) % rotator.ids.length;
-      const iconId = rotator.ids[rotator.index];
+      const list = rotator.entries || [];
+      if (!list.length) continue;
+      rotator.index = (rotator.index + 1) % list.length;
+      const entry = list[rotator.index];
+      const iconId = entry.id;
       rotator.iconWrap.textContent = "";
       rotator.iconWrap.dataset.icon = iconId;
-      rotator.iconWrap.appendChild(createIconInner(iconId, rotator.px));
+      rotator.iconWrap.appendChild(createIconInner(iconId, rotator.px, entry.nbt));
     }
     if (!alive) resetIconRotation();
   }
 
+  function entryIconContext(entry) {
+    const entries = resolveTaskIconEntries(entry);
+    if (entries.length) return entries[0];
+    const id = TASK_DEFAULT_ICONS[taskShortType(entry)] || typeIconRef(entry?.type) || "";
+    return { id, nbt: null };
+  }
+
   function entryIconId(entry) {
-    const ids = resolveItemIds(entry?.item || entry?.icon);
-    if (ids.length) return ids[0];
-    return TASK_DEFAULT_ICONS[taskShortType(entry)] || typeIconRef(entry?.type) || "";
+    return entryIconContext(entry).id || "";
   }
 
   // 第三方任务/奖励类型的图标约定放在 textures/icons/<name>，
   // 如 sdmshop:money -> sdmshoprework:icons/money。类型命名空间与实际 jar 不一致时
-  // 由 resolveKey 的"按路径兜底"纠正。
+  // 只在精确查找失败后才按路径兜底（resolveLegacyKey），不影响物品贴图的严格命名空间解析。
   function typeIconRef(type) {
     const short = String(type || "").replace(/^ftbquests:/i, "").trim();
     const colon = short.indexOf(":");
@@ -2759,8 +2974,9 @@
     if (!name || name.includes("/")) return "";
     const res = window.MCResources;
     if (!res) return "";
-    const key = res.resolveKey(res.key(ns, `icons/${name}`));
-    return res.has(key) ? `${ns}:icons/${name}` : "";
+    const raw = res.key(ns, `icons/${name}`);
+    const key = typeof res.resolveLegacyKey === "function" ? res.resolveLegacyKey(raw) : res.resolveKey(raw);
+    return res.has(key) ? key : "";
   }
 
   function itemName(id) {

@@ -15,9 +15,18 @@
   const metas = new Map();     // 纹理 key -> 同名 .png.mcmeta 的来源（动画/长图信息）
   const langs = new Map();     // "ns:zh_cn" -> 语言文件来源数组（多个 mod 可能各有同名 ns 的 lang）
   const itemTags = new Map();  // "ns:path" -> 物品标签 json 来源数组（jar 与 kubejs/data）
+  const advancements = new Map(); // "ns:path" -> 进度 json 来源（jar 与 kubejs/data），用于取进度任务图标
+  const advancementIconCache = new Map(); // "ns:path" -> {id, nbt}|null，已解析的进度显示图标
+  const advancementIconTasks = new Map(); // "ns:path" -> Promise，避免重复读取同一进度
   const tagScriptFiles = [];   // kubejs/server_scripts 下的 js 来源，解析其中的标签增删
   let tagTablePromise = null;  // readItemTags() 的缓存
   const metaByPath = new Map();// mcmeta 纹理路径 -> key，用于命名空间笔误兜底
+  const kubejsItemTextures = new Map(); // "kubejs:物品名" -> startup_scripts 里 .texture("ns:path") 指定的贴图 key
+  const simplehatsDyeColors = new Map(); // "simplehats:帽子名" -> config/simplehats.json 中的默认可染色 [r,g,b]
+  const missingTextures = new Set();    // 实际取图时缺失的纹理 key，供诊断
+  const untintedItems = new Set();      // 模型带 tintindex 但未命中染色规则（按原版默认白色）的物品，供诊断
+  const modelWarnings = new Set();      // 模型解析诊断：贴图歧义、未知内置父模型等
+  let geoNameIndex = null;              // geos 的 basename 索引（懒构建），避免每个平面物品都线性扫 geo 表
   const urlCache = new Map();   // key -> Promise<string|null>
   const modelCache = new Map(); // 模型 key -> Promise<textures>
   const geoCache = new Map();   // geo key -> Promise<parsed geo>
@@ -79,13 +88,38 @@
     byPath.set(k.slice(k.indexOf(":") + 1), k);
   }
 
-  // 引用里的命名空间写错时（如 rad2: 实际在 rad3 下），按路径兜底
+  // 严格按 namespace:path 精确查找；按 Minecraft 规则，缺命名空间时默认归到 minecraft。
+  // 绝不跨命名空间按路径兜底（否则 minecraft:shield 会串到 kubejs:item/shield）。
   function resolveKey(k) {
     if (!k) return "";
     if (index.has(k)) return k;
-    const colon = k.indexOf(":");
-    const path = colon >= 0 ? k.slice(colon + 1) : k;
-    return byPath.get(path) || k;
+    if (k.indexOf(":") < 0) return `minecraft:${k}`;
+    return k;
+  }
+
+  // 判断物品 id 是否对应整合包中实际存在的物品（用于过滤标签里未安装模组的条目，
+  // 对齐游戏内标签只会绑定已注册物品的行为）
+  function itemExists(itemId) {
+    const text = String(itemId || "").trim().toLowerCase();
+    if (!text || text.startsWith("#") || text.startsWith("itemfilters:")) return false;
+    const colon = text.indexOf(":");
+    const ns = colon >= 0 ? text.slice(0, colon) : "minecraft";
+    const name = colon >= 0 ? text.slice(colon + 1) : text;
+    if (!name) return false;
+    if (index.has(key(ns, `item/${name}`)) || index.has(key(ns, `block/${name}`))) return true;
+    if (models.has(key(ns, `item/${name}`)) || models.has(key(ns, `block/${name}`))) return true;
+    if (ns === "kubejs" && kubejsVirtualModel(ns, `item/${name}`)) return true;
+    return false;
+  }
+
+  // 仅用于整合包迁移遗留的显式引用（如 FTB Quests 的装饰图仍写着 rad2:，实际文件在 rad3:），
+  // 精确查找失败后才按路径兜底；物品模型/贴图查找不要走这里。
+  function resolveLegacyKey(k) {
+    const exact = resolveKey(k);
+    if (!exact || index.has(exact)) return exact;
+    const colon = exact.indexOf(":");
+    const path = colon >= 0 ? exact.slice(colon + 1) : exact;
+    return byPath.get(path) || exact;
   }
 
   // ------------------------------------------------------------------ zip 读取
@@ -145,8 +179,12 @@
           pushLang(`${langMatch[1].toLowerCase()}:${langMatch[2].toLowerCase()}`,
             { kind: "zip", zipFile, method, compSize, localOffset });
         } else {
+          const advMatch = name.match(/^data\/([^/]+)\/advancements?\/(.+)\.json$/i);
           const tagMatch = name.match(/^data\/([^/]+)\/tags\/items\/(.+)\.json$/i);
-          if (tagMatch) {
+          if (advMatch) {
+            advancements.set(`${advMatch[1].toLowerCase()}:${advMatch[2].toLowerCase()}`,
+              { kind: "zip", zipFile, method, compSize, localOffset, mime: "application/json" });
+          } else if (tagMatch) {
             pushItemTag(tagMatch[1], tagMatch[2], { kind: "zip", zipFile, method, compSize, localOffset });
           } else {
             const match = name.match(/assets\/([^/]+)\/models\/(.+)\.json$/i);
@@ -184,6 +222,41 @@
   }
 
   // ------------------------------------------------------------------ 物品模型
+  // KubeJS 用 event.create() 动态注册的物品没有静态模型 json：
+  // 依 .texture("ns:path") 映射 / 默认 kubejs:item/<name> / rad3:misc/marks 显式兜底合成虚拟 item/generated，
+  // 让 itemTexture、itemLayerSpecs 与 MCModel3D 都走标准模型链路。
+  function kubejsVirtualModel(ns, modelPath) {
+    if (String(ns).toLowerCase() !== "kubejs") return null;
+    const m = /^(?:item|block)\/(.+)$/i.exec(String(modelPath));
+    if (!m) return null;
+    const name = m[1].toLowerCase();
+    const candidates = [];
+    const mapped = kubejsItemTextures.get(`kubejs:${name}`);
+    if (mapped) candidates.push(mapped);
+    candidates.push(key("kubejs", `item/${name}`));
+    // 整合包显式规则：kubejs:mark_* 的注册脚本已被注释掉，贴图放在 rad3 资源包的 misc/marks/ 下
+    if (name.startsWith("mark_")) candidates.push(key("rad3", `misc/marks/${name}`));
+    for (const texKey of candidates) {
+      if (!index.has(texKey)) continue;
+      const json = { parent: "item/generated", textures: { layer0: texKey } };
+      return {
+        found: true,
+        builtin: "minecraft:builtin/generated",
+        textures: { layer0: texKey },
+        elements: undefined,
+        display: {},
+        textureSize: null,
+        loader: "",
+        clipsTexture: "",
+        objModel: "",
+        flipV: false,
+        modelTransform: null,
+        layers: [json],
+      };
+    }
+    return null;
+  }
+
   // 沿 parent 链合并出完整模型：textures / elements / display / texture_size。
   // 链上某个 parent 没有对应 json 文件时（内置模型，如 block/cube、item/generated），
   // 把它的名字记在 builtin 里交给调用方解释。
@@ -195,7 +268,10 @@
       const empty = { found: false, builtin: key(ns, modelPath), textures: {}, elements: undefined, display: {}, textureSize: null, layers: [] };
       if (depth > 8) return empty;
       const entry = models.get(key(ns, modelPath));
-      if (!entry) return empty;
+      if (!entry) {
+        const virtual = kubejsVirtualModel(ns, modelPath);
+        return virtual || empty;
+      }
 
       let json;
       try {
@@ -301,6 +377,20 @@
         return result;
       }
 
+      // BloodMagic 符印持有（loader: bloodmagic:loader_holding）的 loader 只负责给基础模型加 NBT 覆盖层，
+      // 无 NBT 的默认图标就是 item/<name>_base 的生成物品模型（见 SigilHoldingBakedModel.baseModel）
+      if (result.loader === "bloodmagic:loader_holding" && !Object.keys(result.textures || {}).length) {
+        const baseName = modelPath.replace(/^(item|block)\//i, "") + "_base";
+        const sub = await follow(`${ns}:item/${baseName}`);
+        if (sub) {
+          return {
+            ...sub,
+            display: { ...result.display, ...(sub.display || {}) },
+            layers: [...result.layers, ...(sub.layers || [])],
+          };
+        }
+      }
+
       return result;
     })();
     modelCache.set(cacheKey, task);
@@ -310,12 +400,43 @@
   // ------------------------------------------------------------------ GeckoLib geo 模型
   // builtin/entity 物品的真实几何体在 assets/<ns>/geo/<name>.geo.json（Bedrock 格式）。
   // 找不到同名文件时，退回命名空间内任意路径以 name 结尾的 geo（如 geo/armor/boots.geo.json）。
+  function geoBoneIndex() {
+    if (geoNameIndex) return geoNameIndex;
+    geoNameIndex = new Map();
+    for (const [k, entry] of geos) {
+      const colon = k.indexOf(":");
+      if (colon < 0) continue;
+      const base = k.slice(colon + 1).split("/").pop();
+      const mk = `${k.slice(0, colon)}:${base}`;
+      if (!geoNameIndex.has(mk)) geoNameIndex.set(mk, entry);
+    }
+    return geoNameIndex;
+  }
+
+  // Bedrock geometry 允许用 children 嵌套骨骼；摊平成带 parent 名的扁平列表，
+  // 与直接写 parent 字段的格式统一，后续才能累积父骨骼的 pivot/rotation。
+  function flattenGeoBones(bones, parentName = "") {
+    const out = [];
+    for (const raw of Array.isArray(bones) ? bones : []) {
+      if (!raw || typeof raw !== "object") continue;
+      const children = Array.isArray(raw.children) ? raw.children : null;
+      const bone = { ...raw };
+      delete bone.children;
+      const parent = raw.parent || parentName;
+      if (parent) bone.parent = parent;
+      out.push(bone);
+      if (children) out.push(...flattenGeoBones(children, raw.name || ""));
+    }
+    return out;
+  }
+
   function geoData(ns, name) {
     const cacheKey = `geo:${key(ns, name)}`;
     const cached = geoCache.get(cacheKey);
     if (cached) return cached;
     const task = (async () => {
       let entry = geos.get(key(ns, name));
+      if (!entry) entry = geoBoneIndex().get(key(ns, name));
       if (!entry) {
         const prefix = `${String(ns).toLowerCase()}:`;
         for (const [k, e] of geos) {
@@ -340,68 +461,453 @@
         found: true,
         textureWidth: desc.texture_width || 16,
         textureHeight: desc.texture_height || 16,
-        bones: Array.isArray(geom.bones) ? geom.bones : [],
+        bones: flattenGeoBones(geom.bones),
       };
     })();
     geoCache.set(cacheKey, task);
     return task;
   }
 
-  // 按模型里的常见写法挑出整张物品贴图（忽略 particle——它只是粒子/占位纹理，
-  // 如 item/template_skull 只有 particle: soul_sand，不能拿来当物品外观）
-  function pickTexture(textures) {
-    for (const name of ["layer0", "texture", "all"]) {
-      const value = textures[name];
-      if (typeof value === "string" && value && !value.startsWith("#")) return value;
-    }
-    for (const name of ["layer1", "side"]) {
-      const value = textures[name];
-      if (typeof value === "string" && value && !value.startsWith("#")) return value;
-    }
-    const values = Object.entries(textures)
-      .filter(([name, value]) => name !== "particle" && typeof value === "string" && value && !value.startsWith("#"))
-      .map(([, value]) => value);
-    if (values.length === 1) return values[0];
-    if (values.length > 1) {
-      // 多纹理方块（如 crafting_table）没有单一贴图键名时，选最具代表性的一面
-      const prefer = (suffix) => values.find((v) => v.endsWith(suffix));
-      return prefer("front") || prefer("top") || prefer("side") || prefer("end") || prefer("0") || values[0];
-    }
-    return "";
+  // ------------------------------------------------------------------ 染色（ItemColors / BlockColors）
+  // 颜色值为 [r, g, b]；返回 null 表示按原版默认白色（不染色）。
+  // 平面 item/generated 的 layerN 在 1.20.1 里 tintindex 就是层号（见原版 ItemModelGenerator）。
+  function rgbOf(v) {
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
   }
 
-  // 沿 #引用 链解析出最终贴图名（如 "#default" -> "bloodmagic:models/altar"）
+  const GRASS_TINT = [124, 189, 107];   // GrassColor.get(0.5, 1.0) 平原草地色 #7CBD6B
+  const FOLIAGE_TINT = [72, 181, 24];   // BlockColors 无坐标时 FoliageColor 默认色 #48B518
+  const POTION_TINT = [56, 93, 198];    // PotionUtils 默认药水色 #385DC6（水瓶）
+  // 1.20.1 原版 MobEffect 颜色（PotionUtils 按效果色计算药水色），及常见模组效果别名
+  const POTION_EFFECT_COLORS = {
+    water: 0x385DC6, awkward: 0x385DC6, mundane: 0x385DC6, thick: 0x385DC6,
+    night_vision: 0xC2FF5A,
+    invisibility: 0x7F8392,
+    leaping: 0x22FF4C, jump_boost: 0x22FF4C,
+    fire_resistance: 0xE49A3A,
+    swiftness: 0x7CAFC6, speed: 0x7CAFC6,
+    slowness: 0x5A6C81,
+    turtle_master: 0x769420,
+    water_breathing: 0x98DAC0,
+    healing: 0xF82423, instant_health: 0xF82423,
+    harming: 0x430A09, instant_damage: 0x430A09,
+    poison: 0x87A363,
+    regeneration: 0xCD5CAB,
+    strength: 0x932423,
+    weakness: 0x484D48,
+    luck: 0x339900,
+    slow_falling: 0xF7F7AD,
+    absorption: 0x2552A5,
+    resistance: 0x99453A, damage_resistance: 0x99453A,
+    haste: 0xD9C043, dig_speed: 0xD9C043,
+    glowing: 0x94A061, glow: 0x94A061, luminous: 0x94A061,
+    danger_sight: 0x94A061,
+    mana_regen_potion: 0x35C7FF, mana_regen: 0x35C7FF,
+  };
+  const LEATHER_TINT = [160, 101, 64];  // LeatherArmorItem 默认皮革色 #A06540
+  const ARS_ARMOR_TINT = [137, 50, 184]; // DyeColor.PURPLE #8932B8（Ars Nouveau 护甲默认色）
+  const AIRCRAFT_TINT = [236, 200, 140]; // Immersive Aircraft 默认帆布色 #ECC88C
+
+  // 刷怪蛋双色：原版取自 1.20.1 SpawnEggItem 注册表，模组条目取自对应模组源码（ForgeSpawnEggItem 构造参数）
+  const SPAWN_EGG_COLORS = {
+    allay_spawn_egg: [56063, 44543],
+    axolotl_spawn_egg: [16499171, 10890612],
+    bat_spawn_egg: [4996656, 986895],
+    bee_spawn_egg: [15582019, 4400155],
+    blaze_spawn_egg: [16167425, 16775294],
+    cat_spawn_egg: [15714446, 9794134],
+    camel_spawn_egg: [16565097, 13341495],
+    cave_spider_spawn_egg: [803406, 11013646],
+    chicken_spawn_egg: [0xA1A1A1, 0xFF0000],
+    cod_spawn_egg: [12691306, 15058059],
+    cow_spawn_egg: [4470310, 0xA1A1A1],
+    creeper_spawn_egg: [894731, 0],
+    dolphin_spawn_egg: [2243405, 0xF9F9F9],
+    donkey_spawn_egg: [5457209, 8811878],
+    drowned_spawn_egg: [9433559, 7969893],
+    elder_guardian_spawn_egg: [13552826, 7632531],
+    ender_dragon_spawn_egg: [0x1C1C1C, 14711290],
+    enderman_spawn_egg: [0x161616, 0],
+    endermite_spawn_egg: [0x161616, 0x6E6E6E],
+    evoker_spawn_egg: [0x959B9B, 1973274],
+    fox_spawn_egg: [14005919, 13396256],
+    frog_spawn_egg: [13661252, 0xFFC77C],
+    ghast_spawn_egg: [0xF9F9F9, 0xBCBCBC],
+    glow_squid_spawn_egg: [611926, 8778172],
+    goat_spawn_egg: [10851452, 5589310],
+    guardian_spawn_egg: [5931634, 15826224],
+    hoglin_spawn_egg: [13004373, 6251620],
+    horse_spawn_egg: [12623485, 0xEEE500],
+    husk_spawn_egg: [7958625, 15125652],
+    iron_golem_spawn_egg: [14405058, 7643954],
+    llama_spawn_egg: [12623485, 10051392],
+    magma_cube_spawn_egg: [0x340000, 0xFCFC00],
+    mooshroom_spawn_egg: [10489616, 0xB7B7B7],
+    mule_spawn_egg: [1769984, 5321501],
+    ocelot_spawn_egg: [15720061, 5653556],
+    panda_spawn_egg: [0xE7E7E7, 0x1B1B22],
+    parrot_spawn_egg: [894731, 0xFF0000],
+    phantom_spawn_egg: [4411786, 0x88FF00],
+    pig_spawn_egg: [15771042, 14377823],
+    piglin_spawn_egg: [10051392, 16380836],
+    piglin_brute_spawn_egg: [5843472, 16380836],
+    pillager_spawn_egg: [5451574, 0x959B9B],
+    polar_bear_spawn_egg: [0xEEEEDE, 14014157],
+    pufferfish_spawn_egg: [16167425, 3654642],
+    rabbit_spawn_egg: [10051392, 7555121],
+    ravager_spawn_egg: [7697520, 5984329],
+    salmon_spawn_egg: [10489616, 951412],
+    sheep_spawn_egg: [0xE7E7E7, 0xFFB5B5],
+    shulker_spawn_egg: [9725844, 5060690],
+    silverfish_spawn_egg: [0x6E6E6E, 0x303030],
+    skeleton_spawn_egg: [0xC1C1C1, 0x494949],
+    skeleton_horse_spawn_egg: [6842447, 15066584],
+    slime_spawn_egg: [5349438, 8306542],
+    sniffer_spawn_egg: [8855049, 2468720],
+    snow_golem_spawn_egg: [14283506, 8496292],
+    spider_spawn_egg: [3419431, 11013646],
+    squid_spawn_egg: [2243405, 7375001],
+    stray_spawn_egg: [0x617677, 0xDDEAEA],
+    strider_spawn_egg: [10236982, 0x4D494D],
+    tadpole_spawn_egg: [7164733, 1444352],
+    trader_llama_spawn_egg: [15377456, 4547222],
+    tropical_fish_spawn_egg: [15690005, 0xFFF9EF],
+    turtle_spawn_egg: [0xE7E7E7, 44975],
+    vex_spawn_egg: [8032420, 15265265],
+    villager_spawn_egg: [5651507, 12422002],
+    vindicator_spawn_egg: [0x959B9B, 2580065],
+    wandering_trader_spawn_egg: [4547222, 15377456],
+    warden_spawn_egg: [1001033, 3790560],
+    witch_spawn_egg: [0x340000, 5349438],
+    wither_spawn_egg: [0x141414, 5075616],
+    wither_skeleton_spawn_egg: [0x141414, 0x474D4D],
+    wolf_spawn_egg: [0xD7D3D3, 13545366],
+    zoglin_spawn_egg: [13004373, 0xE6E6E6],
+    zombie_spawn_egg: [44975, 7969893],
+    zombie_horse_spawn_egg: [3232308, 9945732],
+    zombie_villager_spawn_egg: [5651507, 7969893],
+    zombified_piglin_spawn_egg: [15373203, 5009705],
+    // 模组刷怪蛋（ForgeSpawnEggItem 构造参数）
+    aerwhale_spawn_egg: [12642301, 8887978],
+    zephyr_spawn_egg: [0xDFDFDF, 10080232],
+    forgotten_spawn_egg: [5393733, 9502615],
+    forgotten_guardian_spawn_egg: [8126397, 3170136],
+    dodomeki_spawn_egg: [0x242121, 11775147],
+    goblin_trader_spawn_egg: [5089092, 3239773],
+    vein_goblin_trader_spawn_egg: [15964206, 16014111],
+    guard_spawn_egg: [5651507, 0x959B9B],
+  };
+
+  // 原版方块物品的群系染色（ItemColors 注册表里对应的 ItemColor）
+  const VANILLA_BLOCK_TINTS = {
+    grass_block: GRASS_TINT,
+    grass: GRASS_TINT,
+    fern: GRASS_TINT,
+    tall_grass: GRASS_TINT,
+    large_fern: GRASS_TINT,
+    oak_leaves: FOLIAGE_TINT,
+    jungle_leaves: FOLIAGE_TINT,
+    acacia_leaves: FOLIAGE_TINT,
+    dark_oak_leaves: FOLIAGE_TINT,
+    vine: FOLIAGE_TINT,
+    spruce_leaves: [97, 153, 97],       // FoliageColor.getEvergreenColor() #619961
+    birch_leaves: [128, 167, 85],       // FoliageColor.getBirchColor() #80A755
+    mangrove_leaves: [146, 198, 72],    // FoliageColor.getMangroveColor() #92C648
+    lily_pad: [113, 195, 92],           // BlockColors 7455580 #71C35C
+  };
+
+  // Aether / Aether Redux / Deep Aether / Ancient Aether 的植物与草方块 ItemColor
+  // （取自 Aether Redux ReduxColors.itemColors：[tintindex, color]，其余 tintindex 不染）
+  const AETHER_TINTS = {
+    "aether:aether_grass_block": [1, 11401668],
+    "aether:white_flower": [1, 11401668],
+    "aether:purple_flower": [1, 11401668],
+    "aether_redux:blighted_aether_grass_block": [1, 12496613],
+    "aether_redux:short_aether_grass": [0, 11401668],
+    "aether_redux:splitfern": [0, 11401668],
+    "aether_redux:flareblossom": [1, 11401668],
+    "aether_redux:infernia": [1, 11401668],
+    "aether_redux:luxweed": [1, 12496613],
+    "aether_redux:wyndsprouts": [1, 11401668],
+    "aether_redux:skysprouts": [1, 12582892],
+    "aether_redux:xaelia_patch": [1, 12582892],
+    "aether_redux:aurum": [1, 16772502],
+    "aether_redux:zyatrix": [1, 16774563],
+    "aether_redux:iridia": [1, 12582892],
+    "aether_redux:daggerbloom": [1, 12582892],
+    "aether_redux:theratip": [1, 14155724],
+    "aether_redux:lumina": [1, 13432831],
+    "aether_redux:spirolyctil": [1, 12496613],
+    "aether_redux:blightshade": [1, 12496613],
+    "ancient_aether:sky_grass": [0, 11401668],
+    "ancient_aether:wynd_thistle": [1, 13364478],
+    "ancient_aether:sky_blues": [1, 11401668],
+    "ancient_aether:sunset_rose": [1, 11401668],
+    "ancient_aether:elevetia": [1, 12707530],
+    "deep_aether:radiant_orchid": [1, 13631473],
+    "deep_aether:aerlavender": [1, 12905936],
+    "deep_aether:tall_aerlavender": [1, 12905936],
+    "deep_aether:feather_grass": [1, 13565949],
+    "deep_aether:tall_feather_grass": [1, 13565949],
+    "deep_aether:sky_tulips": [1, 11401668],
+    "deep_aether:iaspove": [1, 11401668],
+    "deep_aether:golden_aspess": [1, 11401668],
+    "deep_aether:echaisy": [1, 11401668],
+  };
+
+  // 把 SNBT 数字节点/字符串数字统一转成 number；取不到返回 null
+  function nbtNum(v) {
+    if (v && typeof v === "object" && v.__snbt === "number") {
+      const n = Number(v.value);
+      return Number.isFinite(n) ? n : null;
+    }
+    if (typeof v === "number") return Number.isFinite(v) ? v : null;
+    if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) return Number(v);
+    return null;
+  }
+
+  // 从物品 NBT/components 里取药水 id（1.20.1 的 Potion 字段或 1.20.5+ 的 potion_contents）
+  function nbtPotionRef(nbt) {
+    if (!nbt || typeof nbt !== "object") return "";
+    let p = nbt.Potion ?? nbt.potion;
+    if (!p && nbt["minecraft:potion_contents"] && typeof nbt["minecraft:potion_contents"] === "object") {
+      p = nbt["minecraft:potion_contents"].potion ?? nbt["minecraft:potion_contents"].Potion;
+    }
+    return typeof p === "string" ? p.trim() : "";
+  }
+
+  // 药水基础效果名（去掉 long_/strong_/extended_/... 等时长/等级前缀后缀）
+  function potionBaseName(potionId) {
+    let name = String(potionId || "").toLowerCase().trim();
+    if (name.includes(":")) name = name.slice(name.indexOf(":") + 1);
+    name = name.replace(/^(extended_|long_|strong_|powerful_|short_|super_|supportive_)+/, "");
+    name = name.replace(/(_long|_strong|_extended|_powerful|_short|_super)$/, "");
+    return name;
+  }
+
+  // 未收录效果色的模组药水：按基础效果名生成稳定的彩色（同基础效果的不同时长/等级同色）
+  function fallbackPotionColor(name) {
+    let hash = 2166136261;
+    for (let i = 0; i < name.length; i++) {
+      hash ^= name.charCodeAt(i);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    const hue = (hash % 360) / 360;
+    const s = 0.55;
+    const v = 0.78;
+    const h6 = hue * 6;
+    const i = Math.floor(h6);
+    const f = h6 - i;
+    const p = v * (1 - s);
+    const q = v * (1 - f * s);
+    const t = v * (1 - (1 - f) * s);
+    let r;
+    let g;
+    let b;
+    switch (i % 6) {
+      case 0: [r, g, b] = [v, t, p]; break;
+      case 1: [r, g, b] = [q, v, p]; break;
+      case 2: [r, g, b] = [p, v, t]; break;
+      case 3: [r, g, b] = [p, q, v]; break;
+      case 4: [r, g, b] = [t, p, v]; break;
+      default: [r, g, b] = [v, p, q];
+    }
+    return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)];
+  }
+
+  // 药水 id -> [r,g,b]；未知模组药水用确定性配色并记录诊断（不再全部显示成水瓶蓝）
+  function potionColor(potionId) {
+    const base = potionBaseName(potionId);
+    if (!base) return POTION_TINT;
+    if (Object.prototype.hasOwnProperty.call(POTION_EFFECT_COLORS, base)) return rgbOf(POTION_EFFECT_COLORS[base]);
+    modelWarnings.add(`unknown-potion-color:${base}`);
+    return fallbackPotionColor(base);
+  }
+
+  // 物品 NBT 指定的药水色：CustomPotionColor 优先，否则按 Potion 效果色；无 NBT 返回 null
+  function nbtPotionTint(nbt) {
+    if (!nbt || typeof nbt !== "object") return null;
+    const custom = nbtNum(nbt.CustomPotionColor ?? nbt.custom_potion_color);
+    if (custom != null) return rgbOf(custom & 0xFFFFFF);
+    const ref = nbtPotionRef(nbt);
+    return ref ? potionColor(ref) : null;
+  }
+
+  function itemTint(itemId, tintIndex = 0, nbt = null) {
+    const id = String(itemId || "").toLowerCase();
+    const colon = id.indexOf(":");
+    const ns = colon >= 0 ? id.slice(0, colon) : "minecraft";
+    const name = colon >= 0 ? id.slice(colon + 1) : id;
+    const idx = Number(tintIndex) || 0;
+    const tag = nbt && typeof nbt === "object" ? nbt : null;
+
+    // 刷怪蛋：layer0 染主色、layer1 染次色；通用 spawn_egg 可从 EntityTag.id 推出对应蛋色
+    if (name.endsWith("_spawn_egg")) {
+      const egg = SPAWN_EGG_COLORS[name];
+      if (egg) return idx <= 1 ? rgbOf(egg[idx]) : null;
+    }
+    if (name === "spawn_egg" && idx <= 1 && tag) {
+      const eid = tag.EntityTag && typeof tag.EntityTag === "object" ? String(tag.EntityTag.id || "") : "";
+      if (eid) {
+        const ep = eid.includes(":") ? eid.slice(eid.indexOf(":") + 1) : eid;
+        const egg = SPAWN_EGG_COLORS[ep.endsWith("_spawn_egg") ? ep : `${ep}_spawn_egg`];
+        if (egg) return rgbOf(egg[idx]);
+      }
+    }
+    // 药水 / 喷溅 / 滞留 / 药水箭：只有 layer0（液体 overlay）染药水色
+    if (ns === "minecraft") {
+      if (name === "potion" || name === "splash_potion" || name === "lingering_potion" || name === "tipped_arrow") {
+        if (idx !== 0) return null;
+        return nbtPotionTint(tag) || POTION_TINT;
+      }
+      // 皮革护甲：layer0 染皮革色（NBT display.color 可覆盖），overlay（layer1）不染
+      if (/^leather_(helmet|chestplate|leggings|boots|horse_armor)$/.test(name)) {
+        if (idx !== 0) return null;
+        const c = tag && tag.display && typeof tag.display === "object" ? nbtNum(tag.display.color) : null;
+        return c != null ? rgbOf(c & 0xFFFFFF) : LEATHER_TINT;
+      }
+      const blockTint = VANILLA_BLOCK_TINTS[name];
+      if (blockTint) return blockTint;
+    }
+
+    const aetherTint = AETHER_TINTS[id];
+    if (aetherTint) return idx === aetherTint[0] ? rgbOf(aetherTint[1]) : null;
+
+    switch (id) {
+      // Undergarden：deepturf 系列用同一固定草色（ItemColor 忽略 tintindex）
+      case "undergarden:deepturf_block":
+      case "undergarden:deepturf":
+      case "undergarden:tall_deepturf":
+        return [91, 117, 91];              // #5B755B
+      // Undergarden：shimmerweed 只染 layer0（tintindex 0），花苞层不染
+      case "undergarden:shimmerweed":
+      case "undergarden:tall_shimmerweed":
+        return idx === 0 ? [91, 117, 91] : null;
+      // 原版石砖水柱：DoTB 使用海洋水色
+      case "dawnoftimebuilder:stone_bricks_water_jet":
+        return [63, 118, 228];             // 默认水体色 #3F76E4
+      // Quark 紫水晶（MyaliteColorLogic 默认 HSB(-0.25, 0.7, 0.8)）
+      case "quark:myalite":
+        return [133, 61, 204];
+      // Ars Nouveau 药水混合器：ParticleColor(200, 0, 200)
+      case "ars_nouveau:potion_melder":
+        return idx === 0 ? [200, 0, 200] : null;
+      // Paraglider 默认伞布色 / 德库叶
+      case "paraglider:paraglider":
+        return idx === 0 ? [166, 89, 85] : null; // #A65955
+      case "paraglider:deku_leaf":
+        return idx === 0 ? [63, 181, 63] : null; // #3FB53F
+      // Embers Tyrfing：gem 层（tintindex 1）在游戏里随 tick 呼吸变色（r 0..64, g 16, b 32..64），
+      // 静态图标取中间偏亮的一帧
+      case "embers:tyrfing":
+        return idx === 1 ? [48, 16, 56] : null;
+      // Aquaculture 可染色鱼线/浮标：无 NBT 时用 DyeableItem 默认色
+      case "aquaculture:bobber":
+        return idx === 0 ? [211, 38, 42] : null; // #D3262A
+      case "aquaculture:fishing_line":
+        return idx === 0 ? [0, 0, 0] : null;     // #000000
+      default:
+        break;
+    }
+
+    // Capsule 胶囊：layer1（coloredoverlay）按 NBT 顶层 color 染色
+    if (id === "capsule:capsule") {
+      if (idx !== 1 || !tag) return null;
+      const c = nbtNum(tag.color);
+      return c != null ? rgbOf(c & 0xFFFFFF) : null;
+    }
+    // Apotheosis 药水护符：layer0 是金色边框，layer1（static 覆盖层）按 NBT 药水色染色
+    if (id === "apotheosis:potion_charm") {
+      return idx === 1 ? nbtPotionTint(tag) : null;
+    }
+
+    // Immersive Aircraft：飞艇/货艇/战舰 layer0（tintindex 0）染默认帆布色
+    if (ns === "immersive_aircraft" && /^(airship|cargo_airship|warship)$/.test(name)) {
+      return idx === 0 ? AIRCRAFT_TINT : null;
+    }
+    // Ars Nouveau 三系法袍：layer0 染默认紫色，金饰层（layer1）不染
+    if (ns === "ars_nouveau" && /^(sorcerer|arcanist|battlemage)_(hood|robes|leggings|boots)$/.test(name)) {
+      return idx === 0 ? ARS_ARMOR_TINT : null;
+    }
+    // SimpleHats：可染色帽子按 config/simplehats.json 的默认色染，模组对所有面使用同一颜色
+    const hatColor = simplehatsDyeColors.get(id);
+    if (hatColor) return hatColor;
+    return null;
+  }
+
+  function noteUntinted(itemId) {
+    if (itemId) untintedItems.add(itemId);
+  }
+
+  // 沿 # 引用链、或裸变量名（如 buildersaddition 的 "stripped"）解析出最终贴图名。
+  // 与 Minecraft 模型加载规则一致：以 # 开头查变量表；没有 # 但变量表里有同名键且不含命名空间时，同样查变量表。
   function resolveTextureName(ref, textures, depth = 0) {
     if (typeof ref !== "string" || !ref || depth > 8) return "";
-    if (!ref.startsWith("#")) return ref;
-    const next = textures && textures[ref.slice(1)];
-    return next ? resolveTextureName(next, textures, depth + 1) : "";
+    if (ref.startsWith("#")) {
+      const next = textures && textures[ref.slice(1)];
+      return next ? resolveTextureName(next, textures, depth + 1) : "";
+    }
+    if (!ref.includes(":") && textures && Object.prototype.hasOwnProperty.call(textures, ref)) {
+      const next = textures[ref];
+      return next ? resolveTextureName(next, textures, depth + 1) : "";
+    }
+    return ref;
   }
 
-  /**
-   * item/generated 的多图层物品（layer0 在下、layer1 在上……，如 l2hostility:cursed）
-   * 返回按层号排序的纹理 key 数组；单层/无 layer 返回空数组或单元素数组。
-   */
-  async function itemLayers(itemId) {
+  // 部分模组通过自定义 ItemOverrides / 模型包装器按 NBT 切换物品模型。
+  // 目前还原 Apotheosis 宝石：GemModel 用 NBT "gem" 的路径取 apotheosis:item/gems/<path>。
+  function itemModelOverride(itemId, nbt = null) {
+    if (!itemId || !nbt || typeof nbt !== "object") return null;
     const colon = itemId.indexOf(":");
     const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
     const name = colon >= 0 ? itemId.slice(colon + 1) : itemId;
-    for (const dir of ["item", "block"]) {
-      const data = await modelData(ns, `${dir}/${name}`);
+    if (ns === "apotheosis" && name === "gem") {
+      const gemRaw = typeof nbt.gem === "string" ? nbt.gem.trim().toLowerCase() : "";
+      if (!gemRaw) return null;
+      const gColon = gemRaw.indexOf(":");
+      const gemPath = (gColon >= 0 ? gemRaw.slice(gColon + 1) : gemRaw).replace(/^\/+/, "");
+      if (!gemPath) return null;
+      const path = `item/gems/${gemPath}`;
+      if (models.has(key("apotheosis", path))) return { ns: "apotheosis", path };
+    }
+    return null;
+  }
+
+  /**
+   * item/generated 的多图层物品（layer0 在下、layer1 在上……，如 l2hostility:cursed）：
+   * 返回按层号排序的 [{ key, tint }]（tint 为 [r,g,b] 或 null），平面物品合成时按顺序叠加并染色。
+   */
+  async function itemLayerSpecs(itemId, nbt = null) {
+    const colon = itemId.indexOf(":");
+    const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
+    const name = colon >= 0 ? itemId.slice(colon + 1) : itemId;
+    const candidates = [];
+    const override = itemModelOverride(itemId, nbt);
+    if (override) candidates.push(override);
+    candidates.push({ ns, path: `item/${name}` }, { ns, path: `block/${name}` });
+    for (const candidate of candidates) {
+      const data = await modelData(candidate.ns, candidate.path);
       if (!data.found) continue;
       const textures = data.textures || {};
       const keys = Object.keys(textures)
         .filter((k) => /^layer\d+$/i.test(k))
         .sort((a, b) => parseInt(a.slice(5), 10) - parseInt(b.slice(5), 10));
-      const layers = [];
+      const specs = [];
       for (const k of keys) {
+        const idx = parseInt(k.slice(5), 10);
         const nameRef = resolveTextureName(textures[k], textures);
         const ref = parseRef(nameRef);
-        if (ref) layers.push(resolveKey(key(ref.ns, ref.path)));
+        if (!ref) continue;
+        specs.push({ key: resolveKey(key(ref.ns, ref.path)), tint: itemTint(itemId, idx, nbt) });
       }
-      if (layers.length) return layers;
+      if (specs.length) return specs;
     }
     return [];
+  }
+
+  async function itemLayers(itemId, nbt = null) {
+    const specs = await itemLayerSpecs(itemId, nbt);
+    return specs.map((spec) => spec.key);
   }
 
   // 读取 Forge OBJ 模型文本，ref 形如 "bloodmagic:models/block/blockaltar.obj"
@@ -422,21 +928,69 @@
     }
   }
 
+  // 把模型贴图变量/贴图名解析成纹理 key（不存在时也返回 key，由调用方用 has() 判断）
+  function textureKeyOf(ref, textures) {
+    const name = resolveTextureName(ref, textures);
+    if (!name) return "";
+    const ref2 = parseRef(name);
+    return ref2 ? resolveKey(key(ref2.ns, ref2.path)) : "";
+  }
+
+  // 按模型结构给出平面阶段可用的唯一贴图；不做启发式猜图（P1-8）。
+  // - item/generated / forge:item_layers（layerN）：仅一层时返回该贴图，多层返回 ""（由 itemLayerSpecs 合成）；
+  // - 有 elements / loader / builtin（cube、cross、entity 等）：属于 3D 几何或特殊渲染器，返回 ""；
+  // - 无几何的普通模型：只有贴图表里能解析出唯一贴图时才采用，多贴图视为歧义并记录诊断。
+  function planeTextureOfModel(itemId, data) {
+    const textures = data.textures || {};
+    const layerKeys = Object.keys(textures)
+      .filter((k) => /^layer\d+$/i.test(k))
+      .sort((a, b) => parseInt(a.slice(5), 10) - parseInt(b.slice(5), 10));
+    // 有静态几何（elements）的模型必须由 3D 渲染器负责
+    if (Array.isArray(data.elements) && data.elements.length) return "";
+    const loader = String(data.loader || "");
+    if (loader && loader !== "forge:item_layers") return "";
+    const builtin = String(data.builtin || "");
+    const builtinPath = builtin.includes(":") ? builtin.slice(builtin.indexOf(":") + 1) : builtin;
+    // generated（item/generated 及其虚拟模型）按 layerN 处理；其他内置模型（entity/cube/cross 等）不在此猜贴图
+    if (builtin && !builtinPath.includes("generated")) return "";
+    if (layerKeys.length) {
+      return layerKeys.length === 1 ? textureKeyOf(textures[layerKeys[0]], textures) : "";
+    }
+    if (loader === "forge:item_layers" || builtinPath.includes("generated")) return "";
+    const names = new Set();
+    for (const [k, value] of Object.entries(textures)) {
+      if (k === "particle" || typeof value !== "string" || !value) continue;
+      const resolved = resolveTextureName(value, textures);
+      if (resolved) names.add(resolved);
+    }
+    if (names.size === 1) {
+      const ref = parseRef([...names][0]);
+      return ref ? resolveKey(key(ref.ns, ref.path)) : "";
+    }
+    if (names.size > 1) modelWarnings.add(`ambiguous-texture:${itemId}`);
+    return "";
+  }
+
   /**
-   * 物品 id（如 ars_nouveau:glyph_leap）-> 它的模型实际引用的贴图 key；查不到返回 ""
+   * 物品 id（如 ars_nouveau:glyph_leap）-> 它的平面阶段实际使用的唯一贴图 key；查不到/应由 3D 渲染时返回 ""
+   * nbt 用于按 NBT 切换模型的物品（如 Apotheosis 宝石）
    */
-  async function itemTexture(itemId) {
+  async function itemTexture(itemId, nbt = null) {
     const colon = itemId.indexOf(":");
     const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
     const name = colon >= 0 ? itemId.slice(colon + 1) : itemId;
-    for (const dir of ["item", "block"]) {
-      const data = await modelData(ns, `${dir}/${name}`);
+    const candidates = [];
+    const override = itemModelOverride(itemId, nbt);
+    if (override) candidates.push(override);
+    candidates.push({ ns, path: `item/${name}` }, { ns, path: `block/${name}` });
+    for (const candidate of candidates) {
+      const data = await modelData(candidate.ns, candidate.path);
       if (!data.found) continue;
-      const picked = pickTexture(data.textures);
-      if (picked) {
-        const ref = parseRef(picked);
-        if (ref) return resolveKey(key(ref.ns, ref.path));
-      }
+      // 有实际内容的物品模型就是最终模型；空壳模型才继续看同名 block 模型
+      const hasContent = Object.keys(data.textures || {}).length || (Array.isArray(data.elements) && data.elements.length)
+        || data.builtin || data.loader;
+      if (!hasContent) continue;
+      return planeTextureOfModel(itemId, data);
     }
     return "";
   }
@@ -511,16 +1065,27 @@
     return added;
   }
 
-  // 索引 kubejs/data/<ns>/tags/items/**/*.json 里的物品标签
+  // 索引 kubejs/data/<ns>/tags/items/**/*.json 里的物品标签，以及 data/<ns>/advancements/**/*.json 进度
   async function scanDataDir(dataHandle) {
     for await (const [ns, child] of dataHandle.entries()) {
       if (child.kind !== "directory") continue;
       const tagsDir = await dirOrNull(child, "tags");
       const itemsDir = tagsDir ? await dirOrNull(tagsDir, "items") : null;
-      if (!itemsDir) continue;
-      const found = [];
-      await walkFiles(itemsDir, "", ".json", found);
-      for (const item of found) pushItemTag(ns, item.path, { kind: "file", file: item.handle });
+      if (itemsDir) {
+        const found = [];
+        await walkFiles(itemsDir, "", ".json", found);
+        for (const item of found) pushItemTag(ns, item.path, { kind: "file", file: item.handle });
+      }
+      for (const folder of ["advancements", "advancement"]) {
+        const advDir = await dirOrNull(child, folder);
+        if (!advDir) continue;
+        const found = [];
+        await walkFiles(advDir, "", ".json", found);
+        for (const item of found) {
+          advancements.set(`${String(ns).toLowerCase()}:${item.path.toLowerCase()}`,
+            { kind: "file", file: item.handle, mime: "application/json" });
+        }
+      }
     }
   }
 
@@ -534,6 +1099,158 @@
       }
     }
     await walk(scriptsHandle, "");
+  }
+
+  // 去掉 JS 注释（保留字符串与换行），避免把注释掉的 event.create 当作已注册物品
+  function stripJsComments(src) {
+    let out = "";
+    let i = 0;
+    while (i < src.length) {
+      const ch = src[i];
+      const next = src[i + 1];
+      if (ch === '"' || ch === "'" || ch === "`") {
+        const quote = ch;
+        out += ch;
+        i++;
+        while (i < src.length) {
+          const c = src[i];
+          out += c;
+          if (c === "\\") {
+            if (i + 1 < src.length) { out += src[i + 1]; i += 2; continue; }
+          }
+          i++;
+          if (c === quote) break;
+        }
+        continue;
+      }
+      if (ch === "/" && next === "/") {
+        while (i < src.length && src[i] !== "\n") i++;
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        i += 2;
+        while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) {
+          if (src[i] === "\n") out += "\n";
+          i++;
+        }
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
+  // 从 event.create(...) 起扫描到整条链式调用的末尾（支持跨行 .displayName().texture()...）
+  function scanJsChainEnd(src, start) {
+    let i = start;
+    let depth = 0;
+    let quote = "";
+    let escaped = false;
+    let started = false;
+    while (i < src.length) {
+      const ch = src[i];
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === quote) quote = "";
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") { quote = ch; i++; continue; }
+      if (ch === "(" || ch === "[" || ch === "{") { depth++; if (ch === "(") started = true; i++; continue; }
+      if (ch === ")" || ch === "]" || ch === "}") {
+        depth--;
+        i++;
+        if (started && depth <= 0) {
+          while (true) {
+            let j = i;
+            while (j < src.length && /\s/.test(src[j])) j++;
+            if (src[j] !== ".") break;
+            j++;
+            const nm = /^\s*[A-Za-z_$][\w$]*/.exec(src.slice(j));
+            if (!nm) break;
+            j += nm[0].length;
+            while (j < src.length && /\s/.test(src[j])) j++;
+            if (src[j] !== "(") { i = j; return i; }
+            let d = 0;
+            let q = "";
+            let esc = false;
+            let p = j;
+            for (; p < src.length; p++) {
+              const c = src[p];
+              if (q) {
+                if (esc) esc = false;
+                else if (c === "\\") esc = true;
+                else if (c === q) q = "";
+                continue;
+              }
+              if (c === '"' || c === "'" || c === "`") { q = c; continue; }
+              if (c === "(") d++;
+              else if (c === ")") { d--; if (d === 0) { p++; break; } }
+            }
+            i = p;
+            if (d !== 0) return i;
+          }
+          return i;
+        }
+        continue;
+      }
+      i++;
+    }
+    return i;
+  }
+
+  // 收集 kubejs/startup_scripts 里 event.create('id')...texture('ns:path') 的物品贴图映射
+  async function collectKubejsItemTextures(startupHandle) {
+    const found = [];
+    await walkFiles(startupHandle, "", ".js", found);
+    for (const item of found) {
+      let text = "";
+      try {
+        text = await readText({ kind: "file", file: item.handle });
+      } catch (error) {
+        continue;
+      }
+      const src = stripJsComments(text);
+      const re = /\bevent\.create\s*\(/g;
+      let m;
+      while ((m = re.exec(src))) {
+        const idm = /^\s*(['"])([^'"]+)\1/.exec(src.slice(re.lastIndex));
+        if (!idm) continue;
+        const end = scanJsChainEnd(src, m.index);
+        const stmt = src.slice(m.index, end);
+        const tm = /\.texture\s*\(\s*(['"])([^'"]+)\1\s*\)/.exec(stmt);
+        if (tm) {
+          const id = `kubejs:${idm[2].replace(/^kubejs:/i, "").toLowerCase()}`;
+          const rawTex = tm[2].replace(/\\/g, "/").trim();
+          const colon = rawTex.indexOf(":");
+          const tNs = colon > 0 ? rawTex.slice(0, colon) : "kubejs";
+          const tPath = colon > 0 ? rawTex.slice(colon + 1) : rawTex;
+          kubejsItemTextures.set(id, key(tNs, tPath));
+        }
+        re.lastIndex = Math.max(re.lastIndex, end);
+      }
+    }
+  }
+
+  // 读取 config/simplehats.json 中开启了染色的帽子的默认颜色
+  async function collectSimplehatsDyeColors(configHandle) {
+    try {
+      const handle = await configHandle.getFileHandle("simplehats.json");
+      const file = await handle.getFile();
+      const json = JSON.parse(await file.text());
+      for (const [name, data] of Object.entries(json || {})) {
+        const dye = data && data["Dye Settings"];
+        if (!dye || dye.enabled !== true) continue;
+        const v = Number(dye["decimal color"]);
+        if (!Number.isFinite(v)) continue;
+        simplehatsDyeColors.set(`simplehats:${String(name).toLowerCase()}`, rgbOf(v & 0xFFFFFF));
+      }
+    } catch (error) {
+      // 配置不存在或结构不同则忽略：没有默认色信息时保持原贴图
+    }
   }
 
   // 读取 options.txt 中启用的资源包顺序；数组末尾 = 游戏内优先级最高（最后应用 = 覆盖前者）。
@@ -622,8 +1339,17 @@
     objs.clear();
     metas.clear();
     itemTags.clear();
+    advancements.clear();
+    advancementIconCache.clear();
+    advancementIconTasks.clear();
     tagScriptFiles.length = 0;
     tagTablePromise = null;
+    kubejsItemTextures.clear();
+    simplehatsDyeColors.clear();
+    missingTextures.clear();
+    untintedItems.clear();
+    modelWarnings.clear();
+    geoNameIndex = null;
     metaByPath.clear();
     urlCache.clear();
     modelCache.clear();
@@ -700,7 +1426,10 @@
       if (dataDir) await scanDataDir(dataDir);
       const scriptsDir = await dirOrNull(kubejs, "server_scripts");
       if (scriptsDir) await collectTagScripts(scriptsDir);
+      const startupDir = await dirOrNull(kubejs, "startup_scripts");
+      if (startupDir) await collectKubejsItemTextures(startupDir);
     }
+    if (config) await collectSimplehatsDyeColors(config);
 
     // 5. 用户直接选了 assets 目录或某个资源包解压目录
     if (!assetsDir && !modsDir) {
@@ -733,7 +1462,7 @@
     if (urlCache.has(k)) return urlCache.get(k);
     const task = (async () => {
       const entry = index.get(k);
-      if (!entry) return null;
+      if (!entry) { missingTextures.add(k); return null; }
       try {
         if (entry.kind === "file") {
           const file = await entry.file.getFile();
@@ -1119,7 +1848,11 @@
         return out;
       };
       const table = {};
-      for (const tag of defs.keys()) table[tag] = expand(tag, new Set());
+      for (const tag of defs.keys()) {
+        // 标签文件里常见 required:false 的跨模组兼容条目，未安装模组的物品不会出现在游戏内标签中
+        const list = expand(tag, new Set()).filter((id) => itemExists(id));
+        if (list.length) table[tag] = list;
+      }
       return table;
     })();
     return tagTablePromise;
@@ -1150,5 +1883,82 @@
     return out;
   }
 
-  root.MCResources = { index, stats, key, parseRef, has, resolveKey, scanRoot, indexZip, blobUrl, itemTexture, itemLayers, modelData, geoData, readObj, textureMeta, displayUrl, readLangTable, readItemTags };
+  // ------------------------------------------------------------------ 进度任务图标
+  // FTB Quests 的 advancement 任务在游戏内优先显示该进度 JSON 的 display.icon
+  // （AdvancementTask.getAltIcon），没有时才退回任务类型默认图标（小麦）。
+  function normalizeAdvancementId(id) {
+    let text = String(id || "").trim().toLowerCase();
+    if (!text) return "";
+    if (!text.includes(":")) text = `minecraft:${text}`;
+    return text;
+  }
+
+  function parseAdvancementIcon(json) {
+    const display = json && typeof json === "object" ? json.display : null;
+    const icon = display && typeof display === "object" ? display.icon : null;
+    if (!icon) return null;
+    let rawId = "";
+    let rawNbt = null;
+    if (typeof icon === "string") {
+      rawId = icon;
+    } else if (icon && typeof icon === "object") {
+      rawId = typeof icon.item === "string" ? icon.item
+        : typeof icon.id === "string" ? icon.id : "";
+      rawNbt = icon.nbt ?? icon.tag ?? icon.components ?? null;
+    }
+    rawId = String(rawId || "").trim().toLowerCase();
+    if (!rawId) return null;
+    if (!rawId.includes(":")) rawId = `minecraft:${rawId}`;
+    let nbt = null;
+    if (typeof rawNbt === "string") {
+      const parser = root.SNBT;
+      if (parser && typeof parser.parse === "function") {
+        try { nbt = parser.parse(rawNbt); } catch (error) { nbt = null; }
+      }
+    } else if (rawNbt && typeof rawNbt === "object") {
+      nbt = rawNbt;
+    }
+    return { id: rawId, nbt };
+  }
+
+  // 异步读取并缓存单个进度的显示图标；找不到返回 null
+  function loadAdvancementIcon(id) {
+    const key = normalizeAdvancementId(id);
+    if (!key) return Promise.resolve(null);
+    if (advancementIconCache.has(key)) return Promise.resolve(advancementIconCache.get(key));
+    if (advancementIconTasks.has(key)) return advancementIconTasks.get(key);
+    const task = (async () => {
+      const entry = advancements.get(key);
+      if (!entry) return null;
+      try {
+        const json = JSON.parse(await readText(entry));
+        return parseAdvancementIcon(json);
+      } catch (error) {
+        return null;
+      }
+    })().then((value) => {
+      advancementIconCache.set(key, value);
+      advancementIconTasks.delete(key);
+      return value;
+    });
+    advancementIconTasks.set(key, task);
+    return task;
+  }
+
+  // 任务书渲染前预先读取当前任务书用到的进度图标，之后可通过 advancementIcon() 同步取用
+  async function preloadAdvancementIcons(ids) {
+    const list = Array.isArray(ids) ? ids : [];
+    const unique = [...new Set(list.map(normalizeAdvancementId).filter(Boolean))];
+    if (!unique.length) return 0;
+    await Promise.all(unique.map((id) => loadAdvancementIcon(id)));
+    return unique.reduce((count, id) => count + (advancementIconCache.get(id) ? 1 : 0), 0);
+  }
+
+  // 同步读取已预加载的进度显示图标（{id, nbt}|null）
+  function advancementIcon(id) {
+    const key = normalizeAdvancementId(id);
+    return key ? (advancementIconCache.get(key) || null) : null;
+  }
+
+  root.MCResources = { index, stats, key, parseRef, has, resolveKey, resolveLegacyKey, itemExists, scanRoot, indexZip, blobUrl, itemTexture, itemModelOverride, itemLayers, itemLayerSpecs, itemTint, potionColor, noteUntinted, resolveTextureName, kubejsItemTextures, missingTextures, untintedItems, modelWarnings, modelData, geoData, readObj, textureMeta, displayUrl, readLangTable, readItemTags, preloadAdvancementIcons, advancementIcon };
 })(typeof window !== "undefined" ? window : globalThis);

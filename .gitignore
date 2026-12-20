@@ -10,3 +10,6 @@ replay_pid*.log
 Thumbs.db
 .DS_Store
 *.tmp
+
+# 本地文档（不上传到 GitHub）
+docs/
