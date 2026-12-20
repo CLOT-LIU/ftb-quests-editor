@@ -6,6 +6,7 @@
 ## 主要功能
 
 - **任务书查看与编辑**：章节 / 分组浏览、任务节点拖拽、属性编辑、依赖连线与跳转链接。
+- **图形化任务条件 / 奖励编辑**：像游戏内 FTB Quests 一样先选择类型（物品、击杀、进度、经验、自选奖励、命令等），再填写对应表单；内置物品搜索选择器和奖励表下拉框，不需要手写 SNBT。
 - **真实图标渲染**：索引整合包中的贴图、模型、语言、物品标签与进度数据，支持平面贴图、多层染色、NBT 变体、附魔流光、动画贴图与 3D 模型。
 - **多种图标兜底**：进度任务读取进度自身的显示图标；物品标签只保留已安装物品；找不到贴图时给出明确的缺失提示。
 - **图标诊断**：顶栏「图标诊断」按钮汇总缺失贴图、未知药水色、未染色物品、未支持模型及 Geo/OBJ/UV 等问题。
@@ -32,6 +33,7 @@ ftb-quests-editor/
 ├─ index.html              编辑器入口页面
 ├─ src/                    前端源码（纯静态，无构建步骤）
 │  ├─ snbt.js              SNBT 解析与序列化
+│  ├─ fallback_assets.js   已移除模组任务物品的内置兜底模型/贴图（Dungeons Gear 等）
 │  ├─ resources.js         整合包资源索引（纹理/模型/语言/标签/进度）
 │  ├─ model3d.js           模型解析与 3D 光栅化图标渲染
 │  ├─ textanimator.js      文本排版与富文本效果
@@ -45,8 +47,23 @@ ftb-quests-editor/
 └─ .gitignore
 ```
 
+## 编辑任务条件与奖励
+
+选中任务后，右侧属性面板的「任务条件」和「奖励」区域会列出已有条目：
+
+- 点击任意条目或右侧的 ✎ 按钮即可打开表单编辑；点 × 删除条目。
+- 点「＋ 添加任务条件」/「＋ 添加奖励」会先弹出类型选择面板（与游戏内 FTB 的添加界面类似）：
+  - 任务条件：物品、勾选标记、进度、击杀实体、经验、进入维度、进入生物群系、发现结构、统计数值、到达坐标、观察、获取流体、Forge 能量、游戏阶段、Quests Additions 游戏时间、自定义等；
+  - 奖励：物品、经验值、经验等级、选择奖励、随机奖励、战利品袋、全表奖励、命令、提示消息、进度、游戏阶段、自定义等。
+- 表单会按类型显示对应字段（数量、NBT 匹配、消耗物品、命令内容、自动领取、全队奖励等），常用选项直接点选；其余选项、标题和图标放在「更多设置」中。
+- 物品字段自带预览和「选择」按钮：可以按物品 ID 或中文名搜索整合包物品并点击选中，也可以直接手动输入 ID。
+- 选择 / 随机 / 战利品 / 全表奖励会从任务书的 `reward_tables` 目录读取奖励表并生成下拉框，也支持手动输入 `table_id`。
+- 编辑已有条目时，未改动的 NBT、ForgeCaps、Item Filters 与 `extraquests_options` 等字段会原样保留。
+- 未预设的模组类型可以选择「其他 / 模组类型」手动填写类型 ID，并通过「高级：直接编辑 SNBT」补充字段；所有类型都保留这个高级入口。
+
 ## 界面与快捷键
 
+- 右侧属性面板只显示当前选中对象的属性：未选中时显示章节属性，选中任务或跳转链接时只显示对应属性；点击顶部「章节属性」或按 `Esc` 可返回章节属性。
 - 左侧章节栏按 `chapter_groups.snbt` 分组展示，分组标题可点击折叠。
 - 任务节点按 `shape` 渲染为圆形 / 方形 / 圆角方形 / 菱形 / 六边形 / 八边形，颜色与选中状态参照游戏内。
 - 悬停任务弹出游戏内样式详情：标题、副标题、描述（解析 `&` 颜色代码）、任务条件与奖励列表。
@@ -66,13 +83,13 @@ ftb-quests-editor/
 
 ### 资源索引
 
-- 索引来源：`mods/*.jar`、`resourcepacks/*.zip`、`config/paxi/resourcepacks`、`config/openloader/resources`、`kubejs/assets`、`kubejs/data` 以及版本自带的 jar。
+- 索引来源：`mods/*.jar`、`resourcepacks/*.zip`、`config/paxi/resourcepacks`、`config/openloader/resources`、`kubejs/assets`、`kubejs/data` 以及版本自带的 jar；本地资源始终优先，`src/fallback_assets.js` 仅在本地缺失时为已移除模组的任务物品提供兜底模型与贴图。
 - 章节 `images` 按真实贴图渲染：坐标为贴图中心，尺寸按 FTB 规则换算，重叠时按 `order` 从小到大叠放并保留像素硬边。
 - 物品贴图与模型严格按 `namespace:path` 查找，缺命名空间时补 `minecraft:`；仅任务装饰图等迁移遗留引用（如 `rad2:...` 实际在 `rad3` 下）会按路径兜底。
 
 ### 物品图标
 
-- 查找顺序：本地整合包贴图 → 物品模型实际引用的贴图 → 在线原版材质（jsDelivr）→ 字母占位。
+- 查找顺序：本地整合包贴图 → 物品模型实际引用的贴图 → 内置兜底资源（已移除模组物品 / 旧版物品 ID 别名，如 `ars_nouveau:mana_bloom_crop -> magebloom_crop`、Dungeons Gear 旧版护甲名）→ 在线原版材质（jsDelivr）→ 字母占位。
 - 平面阶段只对 `item/generated` / `forge:item_layers` 按 `layer0/layer1/...` 叠层，并按原版 / 模组 ItemColor 规则染色；多层贴图包括刷怪蛋、药水、皮革装备、Aether 系植物等。
 - NBT 变体（`tag` 或 1.20.5+ `components`）：
   - 药水 / 喷溅 / 滞留 / 药水箭按 `Potion` 效果取色，`CustomPotionColor` 优先，未收录的模组药水使用确定性配色；
@@ -89,7 +106,7 @@ ftb-quests-editor/
 
 - 有 `elements`、`builtin` 或自定义 loader 的模型交由 3D 渲染器，按 Blockbench / 原版语义解析 `elements/faces/uv/rotation`（支持 `rescale`、`inflate`、缺失 UV 推导、`texture_size` 规则）与 `display.gui` 视角。
 - 使用 Z-buffer 软件光栅化逐像素渲染（2× 超采样、半透明按面深度混合、UV 越界 clamp-to-edge）。
-- 已支持：`block/cube*`、`orientable*`、`cross` 等内置父模型；Forge OBJ（`v/vt/vn/usemtl`）；`forge:composite`；精妙存储木桶与精妙背包；GeckoLib geo（嵌套骨骼父链、`mirror`）；原版头颅 / 龙首 / 盾牌；Supplementaries 罐子、笼子与各色旗帜。
+- 已支持：`block/cube*`、`orientable*`、`cross` 等内置父模型；Forge OBJ（`v/vt/vn/usemtl`）；`forge:composite`；精妙存储木桶（普通桶与 1~4 格限类桶，支持部件组合模型）与精妙背包；GeckoLib geo（嵌套骨骼父链、`mirror`）；原版头颅 / 龙首 / 盾牌、HMAG 模组盾牌、LandsofIcaria 亡灵头骨；Supplementaries 罐子、笼子与各色旗帜；Lootr 箱子、精妙存储箱子（按 NBT `woodType` 与等级叠加木纹底图和装饰层）、Quark 变种箱子、Aquaculture 海神恩惠、Aquaculture 钓具箱、Ars Nouveau 蕴木箱、FramedBlocks 框架箱；原版各色旗帜（按染料色染色）；内置兜底资源中的 Dungeons Gear 等 2D/3D 物品模型。
 
 ### 占位与诊断
 
@@ -100,14 +117,14 @@ ftb-quests-editor/
 
 - `clock` / `compass` 这类依赖模型 `overrides` 切换的图标默认显示基础帧。
 - 未收录的模组药水使用按基础效果生成的确定性配色，并非从模组注册表实测。
-- 以下情况仍显示为文字占位：所属模组已不在整合包内、整合包缺少贴图的自定义物品（如缺失封面的 `mark_*`），以及未提供静态几何 / geo 的第三方 `builtin/entity` 特殊渲染器物品。
+- 以下情况仍显示为文字占位：所属模组已不在整合包内且没有内置兜底资源、整合包缺少贴图的自定义物品（如缺失封面的二/三阶 `mark_*`），以及未提供静态几何 / geo 的第三方 `builtin/entity` 特殊渲染器物品（如 Cataclysm 的部分自定义模型物品）。
 
 ## 编辑支持范围
 
 - 解析章节、任务、任务依赖、章节装饰图、章节分组与奖励表数量。
 - 编辑章节：标题、副标题、图标、分组、默认形状、排序、默认隐藏依赖线。
 - 编辑任务：标题、副标题、图标、坐标、大小、形状、描述、依赖、隐藏依赖线。
-- 任务条件与奖励提供可读预览（图标 + 名称 + 类型），底层仍编辑 SNBT 文本，能保留未知字段。
+- 任务条件与奖励提供可读预览（图标 + 名称 + 类型）与图形化表单编辑，表单未覆盖的字段可在高级 SNBT 中编辑，能保留未知字段。
 - 支持 `1.0d`、`123L`、`0b` 等数字后缀与 `[I; ...]` typed array。
 - 任务无标题时依次使用副标题、第一个任务目标的标题，与游戏内一致；节点图标优先取任务 `icon`，否则取任务条件的图标。
 

@@ -27,6 +27,7 @@
   const untintedItems = new Set();      // 模型带 tintindex 但未命中染色规则（按原版默认白色）的物品，供诊断
   const modelWarnings = new Set();      // 模型解析诊断：贴图歧义、未知内置父模型等
   let geoNameIndex = null;              // geos 的 basename 索引（懒构建），避免每个平面物品都线性扫 geo 表
+  let itemIdCache = null;               // 物品选择器用的可选物品 id 列表（懒构建）
   const urlCache = new Map();   // key -> Promise<string|null>
   const modelCache = new Map(); // 模型 key -> Promise<textures>
   const geoCache = new Map();   // geo key -> Promise<parsed geo>
@@ -95,6 +96,24 @@
     if (index.has(k)) return k;
     if (k.indexOf(":") < 0) return `minecraft:${k}`;
     return k;
+  }
+
+  // 收集可选的物品 id，供任务/奖励编辑器的物品选择器使用：
+  // 物品/方块模型、物品贴图以及 KubeJS 虚拟模型里出现过的物品。
+  function listItemIds() {
+    if (itemIdCache) return itemIdCache;
+    const set = new Set();
+    const addKey = (keyText, allowBlock) => {
+      const match = /^([^:]+):(item|block)\/(.+)$/.exec(keyText);
+      if (!match) return;
+      if (match[2] === "block" && !allowBlock) return;
+      set.add(`${match[1]}:${match[3]}`);
+    };
+    for (const k of models.keys()) addKey(k, true);
+    for (const k of index.keys()) addKey(k, false);
+    for (const id of kubejsItemTextures.keys()) set.add(id);
+    itemIdCache = [...set].sort();
+    return itemIdCache;
   }
 
   // 判断物品 id 是否对应整合包中实际存在的物品（用于过滤标签里未安装模组的条目，
@@ -215,10 +234,27 @@
   }
 
   async function readText(entry) {
+    if (entry.kind === "embedded") return entry.text || "";
     const blob = entry.kind === "file"
       ? await entry.file.getFile()
       : await readZipEntry(entry);
     return blob ? blob.text() : "";
+  }
+
+  // 注册内置兜底资源（已从整合包移除、但任务书仍引用的模组物品模型/贴图）。
+  // 只在整合包自身没有同名资源时补齐，避免覆盖本地资源。
+  function registerEmbeddedAssets() {
+    const emb = root.MC_EMBEDDED_ASSETS;
+    if (!emb || typeof emb !== "object") return;
+    for (const [k, json] of Object.entries(emb.models || {})) {
+      if (!models.has(k)) {
+        const text = typeof json === "string" ? json : JSON.stringify(json);
+        models.set(k, { kind: "embedded", text });
+      }
+    }
+    for (const [k, url] of Object.entries(emb.textures || {})) {
+      if (!index.has(k) && typeof url === "string") index.set(k, { kind: "embedded", url });
+    }
   }
 
   // ------------------------------------------------------------------ 物品模型
@@ -854,6 +890,27 @@
     return ref;
   }
 
+  // 整合包中仍被任务引用的旧版物品 ID 别名（仅影响图标资源查找，不改动任务数据）
+  const ITEM_ALIASES = {
+    "ars_nouveau:mana_bloom_crop": "ars_nouveau:magebloom_crop",
+    // Dungeons Gear 旧版护甲 ID（任务书仍在使用，模型已改名为套装部件）
+    "dungeons_gear:archers_hood": "dungeons_gear:archers_helmet",
+    "dungeons_gear:archers_vest": "dungeons_gear:archers_chestplate",
+    "dungeons_gear:ember_hat": "dungeons_gear:ember_robes_helmet",
+    "dungeons_gear:ember_robe": "dungeons_gear:ember_robes_chestplate",
+    "dungeons_gear:shadow_walker_vest": "dungeons_gear:shadow_walker_chestplate",
+    "dungeons_gear:shadow_walker_hood": "dungeons_gear:shadow_walker_helmet",
+    "dungeons_gear:hunters_vest": "dungeons_gear:hunters_chestplate",
+    "dungeons_gear:fox_vest": "dungeons_gear:fox_chestplate",
+    "dungeons_gear:fox_hood": "dungeons_gear:fox_helmet",
+    "dungeons_gear:spider_hood": "dungeons_gear:spider_helmet",
+    "dungeons_gear:spider_vest": "dungeons_gear:spider_chestplate",
+  };
+
+  function itemAlias(itemId) {
+    return ITEM_ALIASES[String(itemId || "").toLowerCase()] || itemId;
+  }
+
   // 部分模组通过自定义 ItemOverrides / 模型包装器按 NBT 切换物品模型。
   // 目前还原 Apotheosis 宝石：GemModel 用 NBT "gem" 的路径取 apotheosis:item/gems/<path>。
   function itemModelOverride(itemId, nbt = null) {
@@ -878,6 +935,7 @@
    * 返回按层号排序的 [{ key, tint }]（tint 为 [r,g,b] 或 null），平面物品合成时按顺序叠加并染色。
    */
   async function itemLayerSpecs(itemId, nbt = null) {
+    itemId = itemAlias(itemId);
     const colon = itemId.indexOf(":");
     const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
     const name = colon >= 0 ? itemId.slice(colon + 1) : itemId;
@@ -901,6 +959,12 @@
         specs.push({ key: resolveKey(key(ref.ns, ref.path)), tint: itemTint(itemId, idx, nbt) });
       }
       if (specs.length) return specs;
+    }
+    // 个别原版/模组物品模型未随整合包资源索引（如 minecraft:bow），
+    // 但同名物品贴图存在时退化为单层平面图标，避免误落入字母占位。
+    const fallbackKey = resolveKey(key(ns, `item/${name}`));
+    if (index.has(fallbackKey)) {
+      return [{ key: fallbackKey, tint: itemTint(itemId, 0, nbt) }];
     }
     return [];
   }
@@ -976,6 +1040,7 @@
    * nbt 用于按 NBT 切换模型的物品（如 Apotheosis 宝石）
    */
   async function itemTexture(itemId, nbt = null) {
+    itemId = itemAlias(itemId);
     const colon = itemId.indexOf(":");
     const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
     const name = colon >= 0 ? itemId.slice(colon + 1) : itemId;
@@ -992,7 +1057,8 @@
       if (!hasContent) continue;
       return planeTextureOfModel(itemId, data);
     }
-    return "";
+    const fallbackKey = resolveKey(key(ns, `item/${name}`));
+    return index.has(fallbackKey) ? fallbackKey : "";
   }
 
   // ------------------------------------------------------------------ 目录扫描
@@ -1335,6 +1401,7 @@
     index.clear();
     byPath.clear();
     models.clear();
+    itemIdCache = null;
     geos.clear();
     objs.clear();
     metas.clear();
@@ -1430,6 +1497,7 @@
       if (startupDir) await collectKubejsItemTextures(startupDir);
     }
     if (config) await collectSimplehatsDyeColors(config);
+    registerEmbeddedAssets();
 
     // 5. 用户直接选了 assets 目录或某个资源包解压目录
     if (!assetsDir && !modsDir) {
@@ -1463,6 +1531,7 @@
     const task = (async () => {
       const entry = index.get(k);
       if (!entry) { missingTextures.add(k); return null; }
+      if (entry.kind === "embedded") return entry.url || null;
       try {
         if (entry.kind === "file") {
           const file = await entry.file.getFile();
@@ -1960,5 +2029,5 @@
     return key ? (advancementIconCache.get(key) || null) : null;
   }
 
-  root.MCResources = { index, stats, key, parseRef, has, resolveKey, resolveLegacyKey, itemExists, scanRoot, indexZip, blobUrl, itemTexture, itemModelOverride, itemLayers, itemLayerSpecs, itemTint, potionColor, noteUntinted, resolveTextureName, kubejsItemTextures, missingTextures, untintedItems, modelWarnings, modelData, geoData, readObj, textureMeta, displayUrl, readLangTable, readItemTags, preloadAdvancementIcons, advancementIcon };
+  root.MCResources = { index, stats, key, parseRef, has, resolveKey, resolveLegacyKey, itemExists, listItemIds, scanRoot, indexZip, blobUrl, itemTexture, itemAlias, itemModelOverride, itemLayers, itemLayerSpecs, itemTint, potionColor, noteUntinted, resolveTextureName, kubejsItemTextures, missingTextures, untintedItems, modelWarnings, modelData, geoData, readObj, textureMeta, displayUrl, readLangTable, readItemTags, preloadAdvancementIcons, advancementIcon };
 })(typeof window !== "undefined" ? window : globalThis);

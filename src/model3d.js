@@ -863,22 +863,57 @@
     const rotation = Array.isArray(gui.rotation) ? gui.rotation : BLOCK_GUI.rotation;
     const guiScale = Array.isArray(gui.scale) ? gui.scale : BLOCK_GUI.scale;
     const quads = [];
+
+    // 部件本身可能是 sophisticatedstorage:simple_composite（例如限类桶的 limited_2_base
+    // 组合了桶身 base 与内部分隔 middle_inner_trim），需递归展开其 parts 子模型。
+    const resolvePartLayers = async (partNs, partPath, outerTextures, depth = 0) => {
+      if (depth > 8) return [];
+      const partData = await res.modelData(partNs, partPath);
+      if (!partData || !partData.found) return [];
+      if (Array.isArray(partData.elements) && partData.elements.length) {
+        return [{ elements: partData.elements, textures: { ...(partData.textures || {}), ...(outerTextures || {}) } }];
+      }
+      if (partData.loader !== "sophisticatedstorage:simple_composite") return [];
+      const subParts = {};
+      for (const layer of partData.layers || []) {
+        if (!layer || !layer.parts || typeof layer.parts !== "object") continue;
+        for (const [name, def] of Object.entries(layer.parts)) {
+          if (!def || typeof def !== "object") continue;
+          const prev = subParts[name] || { parent: "", textures: {} };
+          subParts[name] = {
+            parent: typeof def.parent === "string" && def.parent ? def.parent : prev.parent,
+            textures: { ...(prev.textures || {}), ...(def.textures || {}) },
+          };
+        }
+      }
+      const out = [];
+      for (const def of Object.values(subParts)) {
+        if (!def.parent) continue;
+        const c = def.parent.indexOf(":");
+        const sNs = c >= 0 ? def.parent.slice(0, c) : partNs;
+        const sPath = c >= 0 ? def.parent.slice(c + 1) : def.parent;
+        const mergedTextures = { ...(def.textures || {}), ...(outerTextures || {}) };
+        out.push(...await resolvePartLayers(sNs, sPath, mergedTextures, depth + 1));
+      }
+      return out;
+    };
+
     for (const name of ["base", "tier"]) {
       const part = parts[name];
       if (!part || !part.model) continue;
       const c = part.model.indexOf(":");
       const pNs = c >= 0 ? part.model.slice(0, c) : ns;
       const pPath = c >= 0 ? part.model.slice(c + 1) : part.model;
-      const partData = await res.modelData(pNs, pPath);
-      if (!partData || !partData.found || !Array.isArray(partData.elements)) continue;
-      const model = {
-        elements: partData.elements,
-        textures: { ...(partData.textures || {}), ...(part.textures || {}) },
-        rotation,
-        guiScale,
-        tints: null,
-      };
-      quads.push(...buildStandardQuads(model));
+      const layersOfPart = await resolvePartLayers(pNs, pPath, part.textures || {}, 0);
+      for (const layer of layersOfPart) {
+        quads.push(...buildStandardQuads({
+          elements: layer.elements,
+          textures: layer.textures,
+          rotation,
+          guiScale,
+          tints: null,
+        }));
+      }
     }
     if (!quads.length) return null;
     return { quads, model: { rotation, guiScale, tints: null } };
@@ -987,9 +1022,10 @@
         from: [8 + fx, 8 - (fy + dy), 8 - (fz + dz)],
         to: [8 + fx + dx, 8 - fy, 8 - fz],
         faces: {
-          // 实体模型里盾牌的装饰正面在 south 侧 UV（第二列），这里映射到朝向相机的 north 几何面
-          north: { texture: "#shield", uv: uv(u0 + dz, v + dz, u0 + dz + dx, v + dz + dy) },
-          south: { texture: "#shield", uv: uv(u0 + dz + dx + dz, v + dz, u0 + dz + dx + dz + dx, v + dz + dy) },
+          // 盾牌贴图第一列是带装饰的正面、第二列是素木背面；镜头看到的是 south 侧，
+          // 因此把第一列 UV 映射到 south、第二列映射到 north（原版盾牌两列一致，不受影响）。
+          north: { texture: "#shield", uv: uv(u0 + dz + dx + dz, v + dz, u0 + dz + dx + dz + dx, v + dz + dy) },
+          south: { texture: "#shield", uv: uv(u0 + dz, v + dz, u0 + dz + dx, v + dz + dy) },
           east: { texture: "#shield", uv: uv(u0, v + dz, u0 + dz, v + dz + dy) },
           west: { texture: "#shield", uv: uv(u0 + dz + dx, v + dz, u0 + dz + dx + dz, v + dz + dy) },
           up: { texture: "#shield", uv: uv(u0 + dz, v, u0 + dz + dx, v + dz) },
@@ -1003,12 +1039,21 @@
     ];
   }
 
-  async function buildShieldModel(res) {
-    const data = await res.modelData("minecraft", "item/shield");
-    const gui = { ...BLOCK_GUI, ...((data && data.found && data.display?.gui) || {}) };
-    const texKeys = ["minecraft:entity/shield_base_nopattern", "minecraft:entity/shield_base"];
-    const texKey = texKeys.find((k) => typeof res.has !== "function" || res.has(k));
+  // 盾牌（原版 minecraft:shield 与 HMAG 等模组盾牌均复用原版 64x64 盾牌 UV 布局）
+  async function buildShieldModel(ns, name, res) {
+    const itemData = await res.modelData(ns, `item/${name}`);
+    let data = itemData;
+    let texKey = "";
+    if (ns === "minecraft" && name === "shield") {
+      data = await res.modelData("minecraft", "item/shield");
+      const texKeys = ["minecraft:entity/shield_base_nopattern", "minecraft:entity/shield_base"];
+      texKey = texKeys.find((k) => typeof res.has !== "function" || res.has(k)) || "";
+    } else {
+      texKey = `${ns}:entity/shield/${name}`;
+      if (typeof res.has === "function" && !res.has(texKey)) return null;
+    }
     if (!texKey) return null;
+    const gui = { ...BLOCK_GUI, ...((data && data.found && data.display?.gui) || {}) };
     const model = {
       elements: buildShieldElements(),
       textures: { shield: texKey },
@@ -1581,10 +1626,308 @@
     return null;
   }
 
+  // 原版箱子几何（资源包没有提供 3D 箱子物品模型时的兜底）
+  const CHEST_FALLBACK_ELEMENTS = [
+    { from: [1, 0, 1], to: [15, 10, 15], faces: { down: { texture: "#chest", uv: [3.5, 4.75, 7, 8.25], rotation: 180 }, north: { texture: "#chest", uv: [10.5, 8.25, 14, 10.75], rotation: 180 }, east: { texture: "#chest", uv: [0, 8.25, 3.5, 10.75], rotation: 180 }, south: { texture: "#chest", uv: [3.5, 8.25, 7, 10.75], rotation: 180 }, west: { texture: "#chest", uv: [7, 8.25, 10.5, 10.75], rotation: 180 } } },
+    { from: [1, 10, 1], to: [15, 14, 15], faces: { up: { texture: "#chest", uv: [10.5, 0, 7, 3.5] }, north: { texture: "#chest", uv: [10.5, 3.75, 14, 4.75], rotation: 180 }, east: { texture: "#chest", uv: [0, 3.75, 3.5, 4.75], rotation: 180 }, south: { texture: "#chest", uv: [3.5, 3.75, 7, 4.75], rotation: 180 }, west: { texture: "#chest", uv: [7, 3.75, 10.5, 4.75], rotation: 180 } } },
+    { from: [7, 7, 0], to: [9, 11, 1], faces: { down: { texture: "#chest", uv: [0.25, 0, 0.75, 0.25], rotation: 180 }, up: { texture: "#chest", uv: [0.75, 0, 1.25, 0.25], rotation: 180 }, north: { texture: "#chest", uv: [1, 0.25, 1.5, 1.25], rotation: 180 }, west: { texture: "#chest", uv: [0.75, 0.25, 1, 1.25], rotation: 180 }, east: { texture: "#chest", uv: [0, 0.25, 0.25, 1.25], rotation: 180 } } },
+  ];
+
+  // 把 ModelPart 的 box（像素坐标）转换成模型 JSON 的 element；
+  // 面 UV 按 Minecraft ModelPart 的展开布局切分，并换算到 0..16 的 UV 空间。
+  // uvMul 可为单个数（正方形贴图）或 [uMul, vMul]（如 64x32 的非正方形实体贴图）
+  function modelPartBoxElement(from, to, texOffU, texOffV, uvMul, texture, extraFaces = null) {
+    const dx = to[0] - from[0];
+    const dy = to[1] - from[1];
+    const dz = to[2] - from[2];
+    const uMul = Array.isArray(uvMul) ? uvMul[0] : uvMul;
+    const vMul = Array.isArray(uvMul) ? uvMul[1] : uvMul;
+    const rect = (px, py, pw, ph) => [
+      (texOffU + px) * uMul,
+      (texOffV + py) * vMul,
+      (texOffU + px + pw) * uMul,
+      (texOffV + py + ph) * vMul,
+    ];
+    const face = (uv) => ({ texture, uv, ...(extraFaces || {}) });
+    return {
+      from,
+      to,
+      faces: {
+        up: face(rect(dz, 0, dx, dz)),
+        down: face(rect(dz + dx, 0, dx, dz)),
+        north: face(rect(dz, dz, dx, dy)),
+        south: face(rect(dz + dx + dz, dz, dx, dy)),
+        west: face(rect(0, dz, dz, dy)),
+        east: face(rect(dz + dx, dz, dz, dy)),
+      },
+    };
+  }
+
+  // LandsofIcaria 亡灵头骨：RevenantSkullModel.createLayer()（128x128 贴图）的
+  // head（texOffs 0,29，7x6x8）、jawUpper（53,55，5x1x6）与 jawLower（55,38，5x1x6）。
+  // 贴图使用实体 CaptainRevenant 贴图；ModelPart 的 -Y 向上坐标已转换成图标模型空间。
+  async function buildIcariaRevenantSkullModel(res) {
+    const texKey = "landsoficaria:entity/captain_revenant";
+    if (typeof res.has === "function" && !res.has(texKey)) return null;
+    const uvMul = 16 / 128;
+    // ModelPart 的 Y 向下为正：y0..y1（y0 在上、y1 在下）映射到元素空间
+    // Y = 4.1 - y，使整体几何在 0..16 中垂直居中（中心约 8）。
+    const box = (x0, y0, z0, x1, y1, z1, u, v) =>
+      modelPartBoxElement([8 + x0, 4.1 - y1, 8 + z0], [8 + x1, 4.1 - y0, 8 + z1], u, v, uvMul, "#skull");
+    const elements = [
+      box(-3.5, -8, -4, 3.5, -2, 4, 0, 29),       // head
+      box(-2.5, -2, -3.5, 2.5, -1, 2.5, 53, 55),  // jawUpper
+      box(-2.5, -0.8, -3.3, 2.5, 0.2, 2.7, 55, 38), // jawLower
+    ];
+    const data = await res.modelData("landsoficaria", "item/revenant_skull");
+    const itemGui = data && data.found && data.display?.gui ? data.display.gui : null;
+    const gui = { ...BLOCK_GUI, ...(itemGui || {}) };
+    const model = {
+      elements,
+      textures: { skull: texKey },
+      rotation: Array.isArray(gui.rotation) ? gui.rotation : BLOCK_GUI.rotation,
+      guiScale: Array.isArray(gui.scale) ? gui.scale : BLOCK_GUI.scale,
+      tints: null,
+    };
+    return { quads: buildStandardQuads(model), model };
+  }
+
+  // Aquaculture 钓具箱：TackleBoxRenderer.createLayer()（64x32 贴图）的
+  // base（texOffs 0,11，14x6x8）、lid（0,0，14x3x8）与挂在 lid 上的 handle（36,0，4x1x2）。
+  async function buildTackleBoxItemModel(res) {
+    const texKey = "aquaculture:entity/tileentity/tackle_box";
+    if (typeof res.has === "function" && !res.has(texKey)) return null;
+    const uvMul = [16 / 64, 16 / 32];
+    // ModelPart 世界坐标：base x0..14 y12..18 z-4..4；lid y9..12；handle x5..9 y8..9 z-1..1。
+    // 转成元素空间：X = 8 + (x - 7) + 1 = x + 2? 保持桶体居中并垂直放到 0..16 中心：
+    // X = x + 1（0..14 -> 1..15）、Y = 21 - y（base 3..9、lid 9..12、handle 12..13）、Z = z + 8。
+    const point = (x, y, z) => [x + 1, 21 - y, z + 8];
+    const base = modelPartBoxElement(point(0, 18, -4), point(14, 12, 4), 0, 11, uvMul, "#box");
+    const lid = modelPartBoxElement(point(0, 12, -4), point(14, 9, 4), 0, 0, uvMul, "#box");
+    const handle = modelPartBoxElement(point(5, 9, -1), point(9, 8, 1), 36, 0, uvMul, "#box");
+    const data = await res.modelData("aquaculture", "item/tackle_box");
+    const itemGui = data && data.found && data.display?.gui ? data.display.gui : null;
+    const model = interpretModel({
+      found: true,
+      builtin: "",
+      elements: [base, lid, handle],
+      textures: { box: texKey },
+      display: itemGui ? { gui: itemGui } : undefined,
+      tints: null,
+    });
+    return model ? { model, res } : null;
+  }
+
+  // 原版旗帜（builtin/entity）：按 BannerModel 的旗面 + 横杆 + 旗杆还原几何，
+  // 旗面使用 entity/banner_base 并按染料颜色染色，旗杆与横杆保持木色。
+  async function buildBannerItemModel(colorName, itemGui, res) {
+    const color = DYE_COLORS[colorName] || DYE_COLORS.white;
+    const shift = 8; // projectPoint 会减去模型中心 8，这里补回以保持旋转中心正确
+    const s = (x, y, z) => [x + shift, y + shift, z + shift];
+    const cloth = modelPartBoxElement(s(-10, -20, -2), s(10, 20, -1), 0, 0, 16 / 64, "#banner", { tintindex: 0 });
+    const bar = modelPartBoxElement(s(-10, 20, -2.5), s(10, 22, -0.5), 0, 42, 16 / 64, "#banner");
+    const pole = modelPartBoxElement(s(-1, -19, -1), s(1, 23, 1), 44, 0, 16 / 64, "#banner");
+    const model = interpretModel({
+      found: true,
+      builtin: "",
+      elements: [cloth, bar, pole],
+      textures: { banner: "minecraft:entity/banner_base" },
+      display: itemGui ? { gui: itemGui } : undefined,
+      tints: { 0: color },
+    });
+    return model ? { model } : null;
+  }
+
+  // 多层贴图合成缓存（key = 基础贴图 + 覆盖层贴图），供精妙存储箱体这类
+  // “木纹底图 + 等级装饰层”的实体贴图使用。
+  const compositeTextureCache = new Map();
+  async function composeTextureLayers(res, baseKey, overlayKey) {
+    const cacheKey = `${baseKey}\u0001${overlayKey}`;
+    if (compositeTextureCache.has(cacheKey)) return compositeTextureCache.get(cacheKey);
+    const task = (async () => {
+      if (typeof document === "undefined") return null;
+      const base = await loadImage(res, baseKey);
+      if (!base) return null;
+      const w = base.naturalWidth || base.width || 0;
+      const h = base.naturalHeight || base.height || 0;
+      if (!w || !h) return null;
+      const overlay = await loadImage(res, overlayKey);
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext && canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(base, 0, 0, w, h);
+      if (overlay) ctx.drawImage(overlay, 0, 0, w, h);
+      return typeof canvas.toDataURL === "function" ? canvas.toDataURL("image/png") : null;
+    })();
+    compositeTextureCache.set(cacheKey, task);
+    return task;
+  }
+
+  // 为单次渲染注入合成贴图：其余贴图仍走原始资源索引
+  function syntheticTextureRes(res, key, url) {
+    return Object.create(res, {
+      has: { value: (k) => (k === key ? true : (typeof res.has === "function" ? res.has(k) : true)) },
+      displayUrl: { value: (k) => (k === key ? Promise.resolve(url) : res.displayUrl(k)) },
+    });
+  }
+
+  // 按模组贴图布局解析箱体贴图：直接贴图，或“基础贴图 + 覆盖层”合成；
+  // 支持原版、Lootr、精妙存储、Quark 变种箱子、Aquaculture 海神恩惠、Ars Nouveau 蕴木箱。
+  async function resolveBewlrChestTexture(ns, name, nbt, res) {
+    const has = (k) => (typeof res.has !== "function" ? true : res.has(k));
+    if (ns === "minecraft") {
+      if (name === "ender_chest") return { texture: "minecraft:entity/chest/ender" };
+      if (name.includes("trapped")) return { texture: "minecraft:entity/chest/trapped" };
+      if (name === "chest") return { texture: "minecraft:entity/chest/normal" };
+      return null;
+    }
+    if (ns === "sophisticatedstorage" && /(?:^|_)chest$/.test(name)) {
+      const tier = name === "chest" ? "wood" : name.slice(0, -"_chest".length);
+      const rawWood = nbt && (nbt.woodType ?? nbt.WoodType ?? nbt.wood_type);
+      const wood = String(rawWood || "oak").trim().toLowerCase() || "oak";
+      const baseKey = `sophisticatedstorage:entity/chest/${wood}`;
+      const overlayKey = `sophisticatedstorage:entity/chest/${tier}_tier`;
+      if (has(baseKey) && has(overlayKey)) return { composite: [baseKey, overlayKey] };
+      return null;
+    }
+    if (ns === "quark" && /(?:^|_)chest$/.test(name)) {
+      let variant = name;
+      let suffix = "normal";
+      if (variant.endsWith("_trapped_chest")) {
+        variant = variant.slice(0, -"_trapped_chest".length);
+        suffix = "trap";
+      } else if (variant.endsWith("_chest")) {
+        variant = variant.slice(0, -"_chest".length);
+      } else {
+        return null;
+      }
+      let prefix = "";
+      if (variant.startsWith("lootr_")) {
+        variant = variant.slice("lootr_".length);
+        prefix = "lootr_";
+      }
+      const texKey = `quark:quark_variant_chests/${variant}/${prefix}${suffix}`;
+      return has(texKey) ? { texture: texKey } : null;
+    }
+    if (ns === "aquaculture" && name === "neptunes_bounty") {
+      const texKey = "aquaculture:entity/tileentity/neptunes_bounty";
+      return has(texKey) ? { texture: texKey } : null;
+    }
+    if (ns === "ars_nouveau" && /(?:^|_)chest$/.test(name)) {
+      const variant = name === "chest" ? "archwood" : name.slice(0, -"_chest".length);
+      for (const k of [`ars_nouveau:model/chest/${variant}/${variant}`, `ars_nouveau:model/chest/${variant}`]) {
+        if (has(k)) return { texture: k };
+      }
+      return null;
+    }
+    const candidates = [];
+    if (name.includes("trapped")) candidates.push(`${ns}:chest_trapped`, `${ns}:block/chest_trapped`);
+    candidates.push(`${ns}:chest`, `${ns}:block/chest`);
+    for (const k of candidates) {
+      if (has(k)) return { texture: k };
+    }
+    return null;
+  }
+
+  // 箱子类（builtin/entity）：模组箱子用对应贴图与原版箱体几何渲染
+  async function buildBewlrChestItemModel(ns, name, itemData, itemGui, nbt, res) {
+    const tex = await resolveBewlrChestTexture(ns, name, nbt, res);
+    if (!tex) return null;
+    let texKey = "";
+    let renderRes = res;
+    if (tex.composite) {
+      const dataUrl = await composeTextureLayers(res, tex.composite[0], tex.composite[1]);
+      if (!dataUrl) return null;
+      texKey = `${ns}:__chest_composite_${tex.composite[0].split("/").pop()}_${tex.composite[1].split("/").pop()}`;
+      renderRes = syntheticTextureRes(res, texKey, dataUrl);
+    } else {
+      texKey = tex.texture;
+      if (typeof res.has === "function" && !res.has(texKey)) return null;
+    }
+    const base = await res.modelData("minecraft", "item/chest");
+    const elements = base && base.found && Array.isArray(base.elements) && base.elements.length
+      ? base.elements
+      : CHEST_FALLBACK_ELEMENTS;
+    const baseGui = base && base.display && base.display.gui ? base.display.gui : null;
+    const model = interpretModel({
+      found: true,
+      builtin: "",
+      elements,
+      textures: { ...((base && base.textures) || {}), chest: texKey },
+      textureSize: (base && base.textureSize) || [16, 16],
+      display: baseGui ? { gui: baseGui } : itemGui ? { gui: itemGui } : (base && base.display) || (itemData && itemData.display),
+    });
+    return model ? { model, res: renderRes } : null;
+  }
+
+  // FramedBlocks 的 Framed Chest 在运行时由 FramedChestModel 把整块伪装方块裁成
+  // 高 14 像素的箱体并保留锁扣；物品模型文件里只写了锁扣，这里补回默认框架箱体。
+  async function buildFramedChestItemModel(ns, name, res) {
+    if (ns !== "framedblocks" || name !== "framed_chest") return null;
+    const has = (k) => (typeof res.has !== "function" ? true : res.has(k));
+    const lockKey = "framedblocks:block/framed_chest_lock";
+    const camoKey = "framedblocks:block/framed_block";
+    if (!has(lockKey) || !has(camoKey)) return null;
+    const itemData = await res.modelData(ns, "item/framed_chest");
+    if (!itemData || !itemData.found) return null;
+    const lockEl = Array.isArray(itemData.elements)
+      ? itemData.elements.find((el) => el && el.from && el.to && el.from[0] === 7 && el.from[1] === 7)
+      : null;
+    const fullUv = [0, 0, 16, 16];
+    const face = { texture: "#camo", uv: fullUv };
+    const body = {
+      from: [1, 0, 1],
+      to: [15, 14, 15],
+      faces: { down: { ...face }, up: { ...face }, north: { ...face }, south: { ...face }, west: { ...face }, east: { ...face } },
+    };
+    const lock = lockEl || {
+      from: [7, 7, 0],
+      to: [9, 11, 1],
+      faces: {
+        north: { uv: [2, 2, 4, 6], texture: "#0" },
+        east: { uv: [0, 2, 1, 6], texture: "#0" },
+        south: { uv: [2, 2, 4, 6], texture: "#0" },
+        west: { uv: [0, 2, 1, 6], texture: "#0" },
+        up: { uv: [2, 0, 4, 1], rotation: 180, texture: "#0" },
+        down: { uv: [2, 0, 4, 1], rotation: 180, texture: "#0" },
+      },
+    };
+    const base = await res.modelData("minecraft", "item/chest");
+    const baseGui = base && base.display && base.display.gui
+      ? base.display.gui
+      : { rotation: [30, 225, 0], translation: [0, 0, 0], scale: [0.625, 0.625, 0.625] };
+    const model = interpretModel({
+      found: true,
+      builtin: "",
+      elements: [body, lock],
+      textures: { 0: lockKey, camo: camoKey },
+      textureSize: [16, 16],
+      display: { gui: baseGui },
+    });
+    return model ? { model, res } : null;
+  }
+
+  // 通用 builtin/entity 物品中可还原静态几何的类型（箱子、原版旗帜）
+  async function buildBewlrItemModel(ns, name, res, nbt = null) {
+    if (typeof res.modelData !== "function") return null;
+    const isBanner = ns === "minecraft" && /^[a-z_]+_banner$/.test(name);
+    const isChest = /(?:^|_)chest$/.test(name) || (ns === "aquaculture" && name === "neptunes_bounty");
+    if (!isBanner && !isChest) return null;
+    const itemData = await res.modelData(ns, `item/${name}`);
+    if (!itemData || !itemData.found) return null;
+    if (!String(itemData.builtin || "").includes("builtin/entity")) return null;
+    const itemGui = itemData.display && itemData.display.gui ? itemData.display.gui : null;
+    if (isBanner) return buildBannerItemModel(name.slice(0, -"_banner".length), itemGui, res);
+    return buildBewlrChestItemModel(ns, name, itemData, itemGui, nbt, res);
+  }
+
   async function draw(itemId, nbt = null) {
     const res = root.MCResources;
     if (!res || !res.modelData) return null;
     if (typeof document === "undefined") return null;
+    if (typeof res.itemAlias === "function") itemId = res.itemAlias(itemId);
 
     const colon = itemId.indexOf(":");
     const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
@@ -1603,11 +1946,30 @@
         if (url) return finish(url);
       }
     }
-    // 原版盾牌（builtin/entity）还原 ShieldModel 的盾面 + 握把几何
-    if (ns === "minecraft" && name === "shield") {
-      const shield = await buildShieldModel(res);
+    // 盾牌（builtin/entity）还原 ShieldModel 的盾面 + 握把几何（原版与 HMAG 模组盾牌）
+    if ((ns === "minecraft" && name === "shield") || (ns === "hmag" && /(?:^|_)shield$/.test(name))) {
+      const shield = await buildShieldModel(ns, name, res);
       if (shield) {
         const url = await renderQuads(shield.quads, shield.model, res);
+        if (url) return finish(url);
+      }
+    }
+    // LandsofIcaria 头骨（builtin/entity，自定义 SkullModel 与实体贴图）
+    if (ns === "landsoficaria" && name === "revenant_skull") {
+      const skull = await buildIcariaRevenantSkullModel(res);
+      if (skull) {
+        const url = await renderQuads(skull.quads, skull.model, res);
+        if (url) return finish(url);
+      }
+    }
+    // Aquaculture 钓具箱（builtin/entity，TackleBoxRenderer 的 ModelPart 盒体）
+    if (ns === "aquaculture" && name === "tackle_box") {
+      const box = await buildTackleBoxItemModel(res);
+      if (box) {
+        box.model.__id = itemId;
+        const quads = buildStandardQuads(box.model);
+        applyItemTints(box.model, quads, itemId, res, nbt);
+        const url = await renderQuads(quads, box.model, res);
         if (url) return finish(url);
       }
     }
@@ -1621,6 +1983,24 @@
         const url = await renderQuads(quads, built.model, res);
         if (url) return finish(url);
       }
+    }
+    // FramedBlocks 伪装箱子：补回被运行时模型裁剪掉的默认框架箱体
+    const framedChest = await buildFramedChestItemModel(ns, name, res);
+    if (framedChest) {
+      framedChest.model.__id = itemId;
+      const quads = buildStandardQuads(framedChest.model);
+      applyItemTints(framedChest.model, quads, itemId, res, nbt);
+      const url = await renderQuads(quads, framedChest.model, framedChest.res || res);
+      if (url) return finish(url);
+    }
+    // 通用 builtin/entity 容器与旗帜：Lootr / 精妙存储 / Quark 等箱子、原版彩色旗帜
+    const bewlrBuilt = await buildBewlrItemModel(ns, name, res, nbt);
+    if (bewlrBuilt) {
+      bewlrBuilt.model.__id = itemId;
+      const quads = buildStandardQuads(bewlrBuilt.model);
+      applyItemTints(bewlrBuilt.model, quads, itemId, res, nbt);
+      const url = await renderQuads(quads, bewlrBuilt.model, bewlrBuilt.res || res);
+      if (url) return finish(url);
     }
 
     let model = null;

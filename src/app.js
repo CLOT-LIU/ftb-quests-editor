@@ -60,6 +60,9 @@
   let tooltipTimer = 0;
   let coordInputs = null;       // 属性面板里的 X / Y 输入框
   let shapeRootEl = null;       // 任务形状所在 <g>
+  let entryEditor = null;       // 任务条件 / 奖励编辑器的草稿状态
+  let activeModalClose = null;  // 当前模态框的关闭函数
+  let rewardTableCache = null;  // 奖励表列表缓存（随任务书载入失效）
 
   document.addEventListener("DOMContentLoaded", init);
 
@@ -419,6 +422,8 @@
   // options.keepView：刷新用，保留原章节 / 选中任务 / 缩放平移，不重新适配视图
   async function loadFiles(items, options = {}) {
     state.files.clear();
+    entryEditor = null;
+    rewardTableCache = null;
     const errors = [];
     for (const item of items) {
       const path = normalizePath(item.path);
@@ -741,6 +746,7 @@
 
   function selectChapter(chapter) {
     if (state.selectedChapter === chapter) return;
+    entryEditor = null;
     state.selectedChapter = chapter;
     state.selectedQuestId = null;
     state.selectedQuestIds.clear();
@@ -1014,6 +1020,7 @@
         applySelectionStyles();
         return;
       }
+      entryEditor = null;
       state.selectedQuestIds.clear();
       state.selectedQuestIds.add(id);
       state.selectedQuestId = id;
@@ -1025,6 +1032,7 @@
 
   function clearSelection() {
     if (!state.selectedQuestId && state.selectedQuestIds.size === 0) return;
+    entryEditor = null;
     state.selectedQuestId = null;
     state.selectedQuestIds.clear();
     applySelectionStyles();
@@ -1949,6 +1957,592 @@
     el.tooltip.classList.add("hidden");
   }
 
+  /* ================= 任务条件 / 奖励可视化编辑 ================= */
+  const TASK_TYPE_DEFS = [
+    {
+      type: "item", label: "物品", icon: "minecraft:diamond", desc: "提交指定物品，可设置数量与 NBT 匹配",
+      fields: [
+        { key: "item", label: "目标物品", kind: "item", required: true },
+        { key: "count", label: "所需数量", kind: "number", suffix: "L", default: 1, min: 1, itemCount: true },
+      ],
+      note: "物品带有 NBT 或 Item Filters（标签 / OR 过滤器等）时，只要物品 ID 不改就会原样保留；需要改内部 NBT 时可展开下方高级 SNBT。",
+    },
+    {
+      type: "checkmark", label: "勾选标记", icon: "ftblibrary:icons/accept_gray", desc: "手动勾选即可完成，常用于剧情确认",
+      fields: [],
+    },
+    {
+      type: "advancement", label: "进度", icon: "minecraft:bookshelf", desc: "达成指定 Minecraft 进度",
+      fields: [
+        { key: "advancement", label: "进度 ID", kind: "text", required: true, placeholder: "minecraft:story/mine_stone" },
+        { key: "criterion", label: "进度标准（criterion，可选）", kind: "text", placeholder: "留空则完成整个进度" },
+      ],
+    },
+    {
+      type: "kill", label: "击杀实体", icon: "minecraft:diamond_sword", desc: "击杀指定生物并达到次数",
+      fields: [
+        { key: "entity", label: "实体 ID", kind: "text", required: true, placeholder: "minecraft:zombie" },
+        { key: "value", label: "击杀数量", kind: "number", suffix: "L", default: 1, min: 1 },
+      ],
+    },
+    {
+      type: "xp", label: "经验", icon: "minecraft:experience_bottle", desc: "达到目标经验等级或经验点",
+      fields: [
+        { key: "value", label: "目标数值", kind: "number", suffix: "L", default: 1, min: 1 },
+        { key: "points", label: "按经验点计算（points）", kind: "bool", help: "不勾选时按经验等级计算" },
+      ],
+    },
+    {
+      type: "dimension", label: "进入维度", icon: "minecraft:nether_portal", desc: "进入指定维度",
+      fields: [
+        { key: "dimension", label: "维度 ID", kind: "text", required: true, placeholder: "minecraft:the_nether" },
+      ],
+    },
+    {
+      type: "biome", label: "进入生物群系", icon: "minecraft:oak_sapling", desc: "到访指定生物群系",
+      fields: [
+        { key: "biome", label: "生物群系 ID", kind: "text", required: true, placeholder: "minecraft:plains" },
+      ],
+    },
+    {
+      type: "structure", label: "发现结构", icon: "minecraft:filled_map", desc: "找到指定结构",
+      fields: [
+        { key: "structure", label: "结构 ID", kind: "text", required: true, placeholder: "minecraft:village_plains" },
+      ],
+    },
+    {
+      type: "stat", label: "统计数值", icon: "minecraft:iron_sword", desc: "原版统计达到目标值",
+      fields: [
+        { key: "stat", label: "统计项", kind: "text", required: true, placeholder: "minecraft:walk_one_cm" },
+        { key: "value", label: "目标数值", kind: "number", default: 1, min: 0 },
+      ],
+    },
+    {
+      type: "location", label: "到达坐标", icon: "minecraft:compass", desc: "到达指定维度的坐标范围",
+      fields: [
+        { key: "dim", label: "维度 ID", kind: "text", placeholder: "minecraft:overworld" },
+        { key: "ignore_dim", label: "忽略维度（ignore_dim）", kind: "bool" },
+        { key: "x", label: "X 坐标", kind: "number", default: 0 },
+        { key: "y", label: "Y 坐标", kind: "number", default: 64 },
+        { key: "z", label: "Z 坐标", kind: "number", default: 0 },
+        { key: "w", label: "X 范围（w）", kind: "number", default: 1, min: 1 },
+        { key: "h", label: "Y 范围（h）", kind: "number", default: 1, min: 1 },
+        { key: "d", label: "Z 范围（d）", kind: "number", default: 1, min: 1 },
+      ],
+    },
+    {
+      type: "observation", label: "观察", icon: "minecraft:spyglass", desc: "观察指定目标一段时间",
+      fields: [
+        { key: "observe_type", label: "观察类型编号", kind: "number", default: 0, min: 0, help: "FTB 的 observe_type 数字，不同数字对应方块 / 实体 / 物品等目标" },
+        { key: "to_observe", label: "观察目标 ID", kind: "text", placeholder: "例如 minecraft:stone 或 minecraft:zombie" },
+        { key: "timer", label: "计时（tick，0 表示不要求）", kind: "number", suffix: "L", default: 0, min: 0 },
+      ],
+    },
+    {
+      type: "fluid", label: "获取流体", icon: "minecraft:water_bucket", desc: "获取指定数量的流体",
+      fields: [
+        { key: "fluid", label: "流体 ID", kind: "text", required: true, placeholder: "minecraft:water" },
+        { key: "fluid_nbt", label: "流体 NBT（可选）", kind: "text" },
+        { key: "amount", label: "数量（mB）", kind: "number", suffix: "L", default: 1000, min: 1 },
+      ],
+    },
+    {
+      type: "forge_energy", label: "Forge 能量", icon: "minecraft:redstone_block", desc: "获取 FE / RF 能量",
+      fields: [
+        { key: "value", label: "所需能量（FE / RF）", kind: "number", suffix: "L", default: 1000, min: 1 },
+      ],
+    },
+    {
+      type: "gamestage", label: "游戏阶段", icon: "minecraft:beacon", desc: "解锁指定游戏阶段",
+      fields: [
+        { key: "stage", label: "阶段名称", kind: "text", required: true, placeholder: "stage_name" },
+      ],
+    },
+    {
+      type: "questsadditions:time", label: "游戏时间", icon: "minecraft:clock", desc: "Quests Additions：累计游戏时间",
+      fields: [
+        { key: "elapsedTime", label: "累计时间（tick）", kind: "number", suffix: "L", default: 2000, min: 1, help: "20 tick = 1 秒，2000 tick = 100 秒" },
+      ],
+    },
+    {
+      type: "custom", label: "自定义", icon: "ftblibrary:icons/color_hsb", desc: "自定义类型，使用高级 SNBT 编辑字段",
+      fields: [],
+      note: "自定义任务没有固定字段，可以在下方高级 SNBT 中填写。",
+    },
+  ];
+
+  const REWARD_TYPE_DEFS = [
+    {
+      type: "item", label: "物品", icon: "minecraft:chest", desc: "发放指定物品，可设置数量与随机加成",
+      fields: [
+        { key: "item", label: "奖励物品", kind: "item", required: true },
+        { key: "count", label: "数量", kind: "number", default: 1, min: 1, itemCount: true },
+        { key: "random_bonus", label: "随机额外数量（可选）", kind: "number", min: 0 },
+        { key: "only_one", label: "背包已有则不发放（only_one）", kind: "bool" },
+      ],
+      note: "物品带有 NBT 或 Item Filters 时，只要物品 ID 不改就会原样保留；需要改内部 NBT 时可展开下方高级 SNBT。",
+    },
+    {
+      type: "xp", label: "经验值", icon: "minecraft:experience_bottle", desc: "发放经验值",
+      fields: [
+        { key: "xp", label: "经验值", kind: "number", default: 20, min: 1 },
+      ],
+    },
+    {
+      type: "xp_levels", label: "经验等级", icon: "minecraft:experience_bottle", desc: "发放经验等级",
+      fields: [
+        { key: "xp_levels", label: "经验等级", kind: "number", default: 1, min: 1 },
+      ],
+    },
+    {
+      type: "choice", label: "选择奖励", icon: "minecraft:chest", desc: "从奖励表中选择一项领取",
+      fields: [
+        { key: "table_id", label: "奖励表", kind: "table", required: true },
+      ],
+    },
+    {
+      type: "random", label: "随机奖励", icon: "minecraft:trapped_chest", desc: "从奖励表中随机抽取一项",
+      fields: [
+        { key: "table_id", label: "奖励表", kind: "table", required: true },
+      ],
+    },
+    {
+      type: "loot", label: "战利品袋", icon: "minecraft:shulker_box", desc: "以战利品袋形式发放奖励表",
+      fields: [
+        { key: "table_id", label: "奖励表", kind: "table", required: true },
+      ],
+    },
+    {
+      type: "all_table", label: "全表奖励", icon: "minecraft:barrel", desc: "发放奖励表中的全部奖励",
+      fields: [
+        { key: "table_id", label: "奖励表", kind: "table", required: true },
+      ],
+    },
+    {
+      type: "command", label: "命令", icon: "minecraft:command_block", desc: "领取时执行一条命令",
+      fields: [
+        { key: "command", label: "命令（支持 @p、{x}/{y}/{z} 等变量）", kind: "textarea", required: true, placeholder: "/give @p minecraft:diamond 1" },
+        { key: "title", label: "显示标题", kind: "text", placeholder: "例如：奖励一个钻石" },
+        { key: "icon", label: "自定义图标（物品 ID，可选）", kind: "icon" },
+        { key: "console", label: "由控制台执行（console）", kind: "bool" },
+        { key: "elevate_perms", label: "管理员权限执行（elevate_perms）", kind: "bool" },
+        { key: "silent", label: "静默执行（silent）", kind: "bool" },
+      ],
+    },
+    {
+      type: "toast", label: "提示消息", icon: "minecraft:paper", desc: "领取时弹出提示框",
+      fields: [
+        { key: "title", label: "提示标题", kind: "text", required: true },
+        { key: "description", label: "提示描述", kind: "textarea" },
+        { key: "icon", label: "自定义图标（物品 ID，可选）", kind: "icon" },
+      ],
+    },
+    {
+      type: "advancement", label: "进度", icon: "minecraft:bookshelf", desc: "直接授予指定进度",
+      fields: [
+        { key: "advancement", label: "进度 ID", kind: "text", required: true, placeholder: "minecraft:story/mine_stone" },
+        { key: "criterion", label: "进度标准（criterion，可选）", kind: "text" },
+      ],
+    },
+    {
+      type: "gamestage", label: "游戏阶段", icon: "minecraft:beacon", desc: "授予或移除游戏阶段",
+      fields: [
+        { key: "stage", label: "阶段名称", kind: "text", required: true, placeholder: "stage_name" },
+        { key: "silent", label: "静默授予（silent）", kind: "bool" },
+        { key: "remove", label: "移除阶段（remove）", kind: "bool" },
+      ],
+    },
+    {
+      type: "custom", label: "自定义", icon: "ftblibrary:icons/color_hsb", desc: "自定义类型，使用高级 SNBT 编辑字段",
+      fields: [],
+      note: "自定义奖励没有固定字段，可以在下方高级 SNBT 中填写。",
+    },
+  ];
+
+  const TASK_COMMON_FIELDS = [
+    { key: "title", label: "自定义标题（可选）", kind: "text", placeholder: "留空则按任务类型自动显示" },
+    { key: "icon", label: "自定义图标（物品 ID，可选）", kind: "icon" },
+    { key: "disable_toast", label: "完成时不弹出提示", kind: "bool" },
+    { key: "secret", label: "隐藏任务（secret）", kind: "bool" },
+  ];
+
+  const REWARD_COMMON_FIELDS = [
+    {
+      key: "auto", label: "自动领取（auto）", kind: "select",
+      options: [["", "默认（不自动领取）"], ["enabled", "自动领取"], ["disabled", "关闭"], ["no_toast", "自动领取但不弹提示"], ["invisible", "自动领取且隐藏"]],
+    },
+    { key: "exclude_from_claim_all", label: "从「领取全部」中排除", kind: "bool" },
+    { key: "team_reward", label: "全队奖励（team_reward）", kind: "bool" },
+    { key: "title", label: "自定义标题（可选）", kind: "text", placeholder: "留空则按奖励类型自动显示" },
+    { key: "icon", label: "自定义图标（物品 ID，可选）", kind: "icon" },
+  ];
+
+  const FALLBACK_ITEM_IDS = [
+    "minecraft:oak_log", "minecraft:oak_planks", "minecraft:cobblestone", "minecraft:stone",
+    "minecraft:coal", "minecraft:iron_ingot", "minecraft:gold_ingot", "minecraft:diamond",
+    "minecraft:emerald", "minecraft:redstone", "minecraft:lapis_lazuli", "minecraft:quartz",
+    "minecraft:stick", "minecraft:string", "minecraft:leather", "minecraft:feather",
+    "minecraft:bone", "minecraft:gunpowder", "minecraft:ender_pearl", "minecraft:blaze_rod",
+    "minecraft:bread", "minecraft:apple", "minecraft:golden_apple", "minecraft:carrot",
+    "minecraft:potato", "minecraft:torch", "minecraft:crafting_table", "minecraft:furnace",
+    "minecraft:chest", "minecraft:wooden_pickaxe", "minecraft:stone_pickaxe", "minecraft:iron_pickaxe",
+    "minecraft:diamond_pickaxe", "minecraft:diamond_sword", "minecraft:shield", "minecraft:bow",
+    "minecraft:arrow", "minecraft:bucket", "minecraft:water_bucket", "minecraft:lava_bucket",
+    "minecraft:experience_bottle", "minecraft:netherrack", "minecraft:soul_sand", "minecraft:obsidian",
+    "minecraft:flint_and_steel", "minecraft:book", "minecraft:enchanted_book", "minecraft:potion",
+    "minecraft:compass", "minecraft:clock", "minecraft:filled_map", "minecraft:name_tag",
+  ];
+
+  function typeDefsFor(kind) {
+    return kind === "task" ? TASK_TYPE_DEFS : REWARD_TYPE_DEFS;
+  }
+
+  function normalizedEntryType(type) {
+    return String(type || "").trim().toLowerCase().replace(/^ftbquests:/, "");
+  }
+
+  function findTypeDef(kind, type) {
+    const key = normalizedEntryType(type);
+    return typeDefsFor(kind).find((def) => def.type === key) || null;
+  }
+
+  function entryTypeIcon(kind, def) {
+    if (def && def.icon) return def.icon;
+    const key = def ? def.type : "";
+    return (kind === "task" && TASK_DEFAULT_ICONS[key]) || typeIconRef(key) || "minecraft:diamond";
+  }
+
+  function entryNumberNode(value, suffix = "") {
+    const text = String(value ?? "").trim();
+    if (!text) return null;
+    const num = Number(text);
+    if (!Number.isFinite(num)) return null;
+    const suf = suffix || "";
+    if (suf.toLowerCase() === "l" && /^-?\d+$/.test(text)) return SNBT.number(num, "L", `${text}L`);
+    return SNBT.number(num, suf);
+  }
+
+  function applyEntryFieldDefault(draft, f) {
+    if (f.kind !== "number" || f.default === undefined) return;
+    const node = entryNumberNode(f.default, f.suffix);
+    if (node) draft[f.key] = node;
+  }
+
+  function makeNewEntry(kind, type) {
+    const entry = { id: newId(), type };
+    const def = findTypeDef(kind, type);
+    if (def) for (const f of def.fields || []) applyEntryFieldDefault(entry, f);
+    return entry;
+  }
+
+  function carryCommonEntryFields(kind, source) {
+    const out = {};
+    const keys = kind === "task"
+      ? ["extraquests_options", "title", "icon", "disable_toast", "secret"]
+      : ["extraquests_options", "auto", "exclude_from_claim_all", "team_reward", "title", "icon"];
+    for (const key of keys) if (source[key] !== undefined) out[key] = source[key];
+    return out;
+  }
+
+  function switchEditorType(editor, type) {
+    const carried = carryCommonEntryFields(editor.kind, editor.draft);
+    const draft = { ...carried, id: editor.draft.id || newId(), type };
+    const def = findTypeDef(editor.kind, type);
+    if (def) for (const f of def.fields || []) applyEntryFieldDefault(draft, f);
+    editor.draft = draft;
+    renderInspector();
+  }
+
+  function switchEditorToOtherType(editor) {
+    const carried = carryCommonEntryFields(editor.kind, editor.draft);
+    editor.draft = { ...carried, id: editor.draft.id || newId(), type: "" };
+    renderInspector();
+  }
+
+  function itemStackId(draft, key = "item") {
+    const value = draft[key];
+    if (!value) return "";
+    if (typeof value === "string") return value;
+    if (typeof value === "object") return String(value.id || "");
+    return String(value);
+  }
+
+  function itemStackCount(draft) {
+    const item = draft.item;
+    if (draft.count !== undefined) return SNBT.asNumber(draft.count, "");
+    if (item && typeof item === "object") {
+      const count = item.Count !== undefined ? item.Count : item.count;
+      if (count !== undefined) return SNBT.asNumber(count, "");
+    }
+    return "";
+  }
+
+  function setItemStackId(draft, key, id) {
+    const old = draft[key];
+    if (!id) { delete draft[key]; return; }
+    if (old && typeof old === "object") {
+      // ID 未变时保留对象里的 NBT / ForgeCaps / Item Filters 数据
+      if (String(old.id || "").toLowerCase() === id.toLowerCase()) return;
+      draft[key] = id;
+      return;
+    }
+    if (old !== id) draft[key] = id;
+  }
+
+  function fieldNumberValue(draft, f) {
+    if (draft[f.key] !== undefined) return SNBT.asNumber(draft[f.key], "");
+    if (f.itemCount) {
+      const count = itemStackCount(draft);
+      if (count !== "") return count;
+    }
+    return f.default !== undefined ? f.default : "";
+  }
+
+  function getRewardTables() {
+    if (rewardTableCache) return rewardTableCache;
+    const tables = [];
+    for (const [path, file] of state.files) {
+      if (!/reward_tables\/.+\.snbt$/i.test(path)) continue;
+      const data = file.data;
+      if (!data || typeof data !== "object") continue;
+      const rawId = typeof data.id === "string" ? data.id : idText(data.id);
+      let dec = "";
+      if (/^[0-9a-fA-F]+$/.test(rawId)) {
+        try { dec = BigInt("0x" + rawId).toString(); } catch { dec = rawId; }
+      } else {
+        dec = rawId;
+      }
+      const name = data.title || (data.loot_crate && data.loot_crate.item_name) || path.split("/").pop();
+      tables.push({ id: rawId, dec, title: plainText(name), path });
+    }
+    tables.sort((a, b) => a.title.localeCompare(b.title, "zh-Hans-CN"));
+    rewardTableCache = tables;
+    return tables;
+  }
+
+  function tableIdDecimal(value) {
+    if (value == null) return "";
+    if (typeof value === "object" && value.__snbt === "number") {
+      if (value.raw) return String(value.raw).replace(/[lL]$/, "");
+      return String(value.value ?? "");
+    }
+    const text = String(value).trim().replace(/[lL]$/, "");
+    if (/^[0-9a-fA-F]{16}$/.test(text)) {
+      try { return BigInt("0x" + text).toString(); } catch { return text; }
+    }
+    return text;
+  }
+
+  function parseTableIdInput(text) {
+    const raw = String(text || "").trim().replace(/[lL]$/, "");
+    if (!raw) return "";
+    if (/^\d+$/.test(raw)) return raw;
+    if (/^[0-9a-fA-F]{16}$/.test(raw)) {
+      try { return BigInt("0x" + raw).toString(); } catch { return null; }
+    }
+    return null;
+  }
+
+  function makeTableIdNode(decimal) {
+    const text = String(decimal || "").trim();
+    if (!/^\d+$/.test(text)) return null;
+    const num = Number(text);
+    if (!Number.isFinite(num)) return null;
+    return SNBT.number(num, "L", `${text}L`);
+  }
+
+  function findRewardTable(value) {
+    const dec = tableIdDecimal(value);
+    if (!dec) return null;
+    return getRewardTables().find((table) => table.dec === dec) || null;
+  }
+
+  function tableTitleSuffix(value) {
+    const table = findRewardTable(value);
+    return table ? `「${table.title}」` : "";
+  }
+
+  function openModalBase(titleText, boxClass = "") {
+    if (activeModalClose) activeModalClose();
+    const overlay = document.createElement("div");
+    overlay.className = "modalOverlay";
+    const box = document.createElement("div");
+    box.className = `modalBox ${boxClass}`.trim();
+    const head = document.createElement("div");
+    head.className = "modalHead";
+    const titleEl = document.createElement("span");
+    titleEl.textContent = titleText;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "modalClose";
+    closeBtn.title = "关闭";
+    closeBtn.textContent = "×";
+    head.append(titleEl, closeBtn);
+    const body = document.createElement("div");
+    body.className = "modalBody";
+    box.append(head, body);
+    overlay.appendChild(box);
+    let closed = false;
+    const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); close(); } };
+    function close() {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener("keydown", onKey);
+      overlay.remove();
+      if (activeModalClose === close) activeModalClose = null;
+    }
+    closeBtn.addEventListener("click", close);
+    overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(); });
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(overlay);
+    activeModalClose = close;
+    return { overlay, box, body, head, close };
+  }
+
+  function openTypePicker(kind, onPick) {
+    const isTask = kind === "task";
+    const { body, close } = openModalBase(isTask ? "选择任务条件类型" : "选择奖励类型", "typePickerBox");
+    const hint = document.createElement("div");
+    hint.className = "modalHint";
+    hint.textContent = isTask ? "选择一种任务条件，再填写对应参数" : "选择一种奖励，再填写对应参数";
+    const grid = document.createElement("div");
+    grid.className = "typePickerGrid";
+    const pick = (type) => { close(); onPick(type); };
+    for (const def of typeDefsFor(kind)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "typePickCard";
+      btn.dataset.type = def.type;
+      const iconBox = document.createElement("span");
+      iconBox.className = "typePickIcon";
+      iconBox.appendChild(createIconInner(entryTypeIcon(kind, def), 26));
+      const textBox = document.createElement("span");
+      textBox.className = "typePickText";
+      const nameEl = document.createElement("span");
+      nameEl.className = "typePickName";
+      nameEl.textContent = def.label;
+      const descEl = document.createElement("span");
+      descEl.className = "typePickDesc";
+      descEl.textContent = def.desc || "";
+      textBox.append(nameEl, descEl);
+      btn.append(iconBox, textBox);
+      btn.addEventListener("click", () => pick(def.type));
+      grid.appendChild(btn);
+    }
+    const other = document.createElement("button");
+    other.type = "button";
+    other.className = "typePickCard";
+    other.dataset.type = "__other__";
+    const otherIcon = document.createElement("span");
+    otherIcon.className = "typePickIcon";
+    otherIcon.appendChild(createIconInner("minecraft:name_tag", 26));
+    const otherText = document.createElement("span");
+    otherText.className = "typePickText";
+    const otherName = document.createElement("span");
+    otherName.className = "typePickName";
+    otherName.textContent = "其他 / 模组类型";
+    const otherDesc = document.createElement("span");
+    otherDesc.className = "typePickDesc";
+    otherDesc.textContent = "手动填写类型 ID，使用高级 SNBT 编辑字段";
+    otherText.append(otherName, otherDesc);
+    other.append(otherIcon, otherText);
+    other.addEventListener("click", () => pick("__other__"));
+    grid.appendChild(other);
+    body.append(hint, grid);
+  }
+
+  function resourceItemIds() {
+    const res = window.MCResources;
+    if (res && typeof res.listItemIds === "function") {
+      const list = res.listItemIds();
+      if (list && list.length) return list;
+    }
+    return FALLBACK_ITEM_IDS;
+  }
+
+  let itemPickerEntriesCache = null;
+  let itemPickerEntriesSource = null;
+  let itemPickerEntriesLang = null;
+
+  function openItemPicker(currentId, onPick) {
+    const { body, close } = openModalBase("选择物品", "itemPickerBox");
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "itemPickerSearch";
+    search.placeholder = "搜索物品 ID 或中文名，例如 diamond / 钻石";
+    const hint = document.createElement("div");
+    hint.className = "itemPickHint";
+    const listEl = document.createElement("div");
+    listEl.className = "itemPickList";
+    body.append(search, hint, listEl);
+    const all = resourceItemIds();
+    const getEntries = () => {
+      if (itemPickerEntriesCache && itemPickerEntriesSource === all && itemPickerEntriesLang === langTable) {
+        return itemPickerEntriesCache;
+      }
+      const entries = all.map((id) => {
+        const name = itemName(id);
+        return { id, name, idLower: id.toLowerCase(), nameLower: String(name).toLowerCase() };
+      });
+      itemPickerEntriesCache = entries;
+      itemPickerEntriesSource = all;
+      itemPickerEntriesLang = langTable;
+      return entries;
+    };
+    let shown = [];
+    const render = () => {
+      const query = search.value.trim().toLowerCase();
+      let matched;
+      if (!query) {
+        matched = getEntries().filter((entry) => entry.id.startsWith("minecraft:")).slice(0, 80);
+        hint.textContent = `常用物品（输入关键词搜索全部 ${all.length} 个物品）`;
+      } else {
+        const tokens = query.split(/\s+/).filter(Boolean);
+        const allMatched = getEntries().filter((entry) => tokens.every((t) => entry.idLower.includes(t) || entry.nameLower.includes(t)));
+        hint.textContent = `匹配 ${allMatched.length} 个物品` + (allMatched.length > 120 ? "，显示前 120 个" : "");
+        matched = allMatched.slice(0, 120);
+      }
+      shown = matched;
+      listEl.textContent = "";
+      if (!matched.length) {
+        const empty = document.createElement("div");
+        empty.className = "inlineMeta";
+        empty.textContent = "没有匹配的物品，可直接在输入框填写物品 ID";
+        listEl.appendChild(empty);
+        return;
+      }
+      for (const item of matched) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "itemPickRow";
+        btn.dataset.id = item.id;
+        const iconWrap = document.createElement("span");
+        iconWrap.className = "itemPickIcon";
+        iconWrap.appendChild(createIconInner(item.id, 20));
+        const nameEl = document.createElement("span");
+        nameEl.className = "itemPickName";
+        nameEl.textContent = item.name;
+        const idEl = document.createElement("span");
+        idEl.className = "itemPickId";
+        idEl.textContent = item.id;
+        btn.append(iconWrap, nameEl, idEl);
+        btn.addEventListener("click", () => { close(); onPick(item.id); });
+        listEl.appendChild(btn);
+      }
+    };
+    search.addEventListener("input", render);
+    search.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && shown.length) {
+        e.preventDefault();
+        const id = shown[0].id;
+        close();
+        onPick(id);
+      }
+    });
+    render();
+    if (search.focus) search.focus();
+  }
+
   /* ================= 属性面板 ================= */
   function renderInspector() {
     el.inspectorContent.textContent = "";
@@ -1965,17 +2559,43 @@
       return;
     }
 
-    el.inspectorContent.appendChild(buildChapterPanel(chapter));
-    if (state.selectedQuestIds.size > 1) {
-      const { panel, body } = makePanel("多选");
-      const p = document.createElement("p");
-      p.className = "empty";
-      p.textContent = `已选中 ${state.selectedQuestIds.size} 个任务：可拖动整体移动、Delete 批量删除、Ctrl+方向键微调位置。`;
-      body.appendChild(p);
-      el.inspectorContent.appendChild(panel);
+    // 右侧栏只显示当前选中对象的属性，避免章节属性与任务属性同时堆叠
+    if (quest) {
+      appendInspectorNav(chapter);
+      if (state.selectedQuestIds.size > 1) {
+        const { panel, body } = makePanel("多选");
+        const p = document.createElement("p");
+        p.className = "empty";
+        p.textContent = `已选中 ${state.selectedQuestIds.size} 个任务：可拖动整体移动、Delete 批量删除、Ctrl+方向键微调位置。`;
+        body.appendChild(p);
+        el.inspectorContent.appendChild(panel);
+      }
+      el.inspectorContent.appendChild(buildQuestPanel(quest, chapter));
+      return;
     }
-    if (quest) el.inspectorContent.appendChild(buildQuestPanel(quest, chapter));
-    if (link) el.inspectorContent.appendChild(buildLinkPanel(link));
+    if (link) {
+      appendInspectorNav(chapter);
+      el.inspectorContent.appendChild(buildLinkPanel(link));
+      return;
+    }
+    el.inspectorContent.appendChild(buildChapterPanel(chapter));
+  }
+
+  function appendInspectorNav(chapter) {
+    const bar = document.createElement("div");
+    bar.className = "inspectorNav";
+    const label = document.createElement("span");
+    label.className = "inspectorNavLabel";
+    label.textContent = `当前章节：${plainText(chapter.title || chapter.__name || "未命名")}`;
+    label.title = label.textContent;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn small";
+    btn.textContent = "章节属性";
+    btn.title = "取消选中并返回章节属性 (Esc)";
+    btn.addEventListener("click", () => clearSelection());
+    bar.append(label, btn);
+    el.inspectorContent.appendChild(bar);
   }
 
   function buildChapterPanel(chapter) {
@@ -2063,17 +2683,16 @@
       textareaInput((quest.description || []).join("\n"), (v) => setArrayLines(quest, "description", v, true), 4)));
 
     // 任务条件
-    body.appendChild(makeEntriesBlock("任务条件", quest.tasks || [], "task", (value) =>
-      setParsed(quest, "tasks", value)));
+    body.appendChild(makeEntriesBlock(quest, "任务条件", quest.tasks || [], "tasks", "task"));
 
     // 奖励
-    body.appendChild(makeEntriesBlock("奖励", quest.rewards || [], "reward", (value) =>
-      setParsed(quest, "rewards", value)));
+    body.appendChild(makeEntriesBlock(quest, "奖励", quest.rewards || [], "rewards", "reward"));
 
     return panel;
   }
 
-  function makeEntriesBlock(title, entries, kind, onEdit) {
+  function makeEntriesBlock(quest, title, entries, fieldKey, kind) {
+    const isTask = kind === "task";
     const wrap = document.createElement("div");
     wrap.className = "field";
 
@@ -2089,42 +2708,465 @@
       none.textContent = "（暂无）";
       list.appendChild(none);
     } else {
-      for (const entry of entries) {
+      entries.forEach((entry, index) => {
         const row = document.createElement("div");
         row.className = "entryRow";
+        row.title = `点击编辑${title}`;
         const iconBox = document.createElement("div");
         iconBox.className = "entryIcon";
         const entryIcon = entryIconContext(entry);
         iconBox.appendChild(createIconInner(entryIcon.id, 20, entryIcon.nbt));
         const text = document.createElement("div");
         text.className = "entryText";
-        text.innerHTML = parseMc(kind === "task" ? taskText(entry) : rewardText(entry));
+        text.innerHTML = parseMc(isTask ? taskText(entry) : rewardText(entry));
         const type = document.createElement("div");
         type.className = "entryType";
         type.textContent = String(entry.type || "?");
-        row.append(iconBox, text, type);
+        const actions = document.createElement("div");
+        actions.className = "entryActions";
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "iconBtn";
+        editBtn.title = `编辑这个${isTask ? "任务条件" : "奖励"}`;
+        editBtn.textContent = "✎";
+        editBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          startEditEntry(quest, fieldKey, kind, index, entry);
+        });
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "iconBtn danger";
+        delBtn.title = `删除这个${isTask ? "任务条件" : "奖励"}`;
+        delBtn.textContent = "×";
+        delBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          deleteEntry(quest, fieldKey, kind, index);
+        });
+        actions.append(editBtn, delBtn);
+        row.append(iconBox, text, type, actions);
+        row.addEventListener("click", (e) => {
+          if (e.target && e.target.closest && e.target.closest("button")) return;
+          startEditEntry(quest, fieldKey, kind, index, entry);
+        });
         list.appendChild(row);
-      }
+      });
     }
     wrap.appendChild(list);
+
+    const editing = entryEditor && entryEditor.quest === quest && entryEditor.fieldKey === fieldKey ? entryEditor : null;
+    if (editing) {
+      wrap.appendChild(buildEntryEditor(editing));
+    } else {
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "btn small addEntryBtn";
+      addBtn.textContent = isTask ? "＋ 添加任务条件" : "＋ 添加奖励";
+      addBtn.addEventListener("click", () => {
+        openTypePicker(kind, (type) => {
+          if (type === "__other__") {
+            entryEditor = { quest, fieldKey, kind, index: null, draft: { id: newId(), type: "" } };
+          } else {
+            entryEditor = { quest, fieldKey, kind, index: null, draft: makeNewEntry(kind, type) };
+          }
+          renderInspector();
+        });
+      });
+      wrap.appendChild(addBtn);
+    }
+
+    return wrap;
+  }
+
+  function startEditEntry(quest, fieldKey, kind, index, entry) {
+    let draft;
+    try {
+      draft = SNBT.parse(SNBT.stringify(entry));
+    } catch {
+      draft = { ...entry };
+    }
+    entryEditor = { quest, fieldKey, kind, index, draft };
+    renderInspector();
+  }
+
+  function deleteEntry(quest, fieldKey, kind, index) {
+    const isTask = kind === "task";
+    if (!confirm(`确定删除这个${isTask ? "任务条件" : "奖励"}吗？`)) return;
+    const list = Array.isArray(quest[fieldKey]) ? [...quest[fieldKey]] : [];
+    list.splice(index, 1);
+    quest[fieldKey] = list;
+    if (entryEditor && entryEditor.quest === quest && entryEditor.fieldKey === fieldKey) entryEditor = null;
+    commit(isTask ? "已删除任务条件，记得保存" : "已删除奖励，记得保存");
+    renderInspector();
+  }
+
+  function buildEntryEditor(editor) {
+    const isTask = editor.kind === "task";
+    const draft = editor.draft;
+    const def = findTypeDef(editor.kind, draft.type);
+    const wrap = document.createElement("div");
+    wrap.className = "entryEditor";
+
+    const head = document.createElement("div");
+    head.className = "entryEditorHead";
+    const headText = document.createElement("div");
+    headText.className = "entryEditorHeadText";
+    const titleEl = document.createElement("div");
+    titleEl.className = "entryEditorTitle";
+    titleEl.textContent = `${editor.index == null ? "添加" : "编辑"}${isTask ? "任务条件" : "奖励"}`;
+    const typeEl = document.createElement("div");
+    typeEl.className = "entryEditorType";
+    typeEl.textContent = `${def ? def.label : "其他类型"} · ${draft.type || "未填写类型"}`;
+    headText.append(titleEl, typeEl);
+    const changeTypeBtn = document.createElement("button");
+    changeTypeBtn.type = "button";
+    changeTypeBtn.className = "btn small";
+    changeTypeBtn.textContent = "更换类型";
+    changeTypeBtn.addEventListener("click", () => {
+      openTypePicker(editor.kind, (type) => {
+        if (type === "__other__") {
+          switchEditorToOtherType(editor);
+          return;
+        }
+        if (normalizedEntryType(editor.draft.type) === type) return;
+        switchEditorType(editor, type);
+      });
+    });
+    head.append(headText, changeTypeBtn);
+    wrap.appendChild(head);
+
+    let rawArea = null;
+    let rawDirty = false;
+    const syncRaw = () => {
+      if (!rawDirty && rawArea) rawArea.value = SNBT.stringify(editor.draft);
+    };
+
+    if (!def) {
+      const typeField = field("类型 ID（必填）",
+        textInput(editor.draft.type || "", (v) => {
+          editor.draft.type = v.trim();
+          syncRaw();
+        }, { placeholder: "modid:task_name" }));
+      wrap.appendChild(typeField);
+    }
+    if (def && def.note) {
+      const note = document.createElement("div");
+      note.className = "entryEditorNote";
+      note.textContent = def.note;
+      wrap.appendChild(note);
+    } else if (!def) {
+      const note = document.createElement("div");
+      note.className = "entryEditorNote";
+      note.textContent = "这是未预设的任务/奖励类型，请填写类型 ID，并在下方高级 SNBT 中填写字段。";
+      wrap.appendChild(note);
+    }
+
+    for (const f of def ? def.fields || [] : []) {
+      wrap.appendChild(buildEntryField(editor, f, syncRaw));
+    }
+
+    const commonFields = (isTask ? TASK_COMMON_FIELDS : REWARD_COMMON_FIELDS)
+      .filter((f) => !(def && (def.fields || []).some((own) => own.key === f.key)));
+    if (commonFields.length) {
+      const more = document.createElement("details");
+      more.className = "snbtBox entryMore";
+      const summary = document.createElement("summary");
+      summary.textContent = isTask ? "更多设置（标题 / 图标 / 提示）" : "更多设置（自动领取 / 团队 / 标题图标）";
+      const inner = document.createElement("div");
+      inner.className = "entryMoreBody";
+      for (const f of commonFields) inner.appendChild(buildEntryField(editor, f, syncRaw));
+      more.append(summary, inner);
+      wrap.appendChild(more);
+    }
 
     const details = document.createElement("details");
     details.className = "snbtBox";
     const summary = document.createElement("summary");
-    summary.textContent = `编辑 ${title} SNBT`;
-    details.appendChild(summary);
-    const inner = document.createElement("div");
-    inner.className = "field";
-    inner.appendChild(textareaInput(SNBT.stringify(entries), (v) => {
-      try {
-        onEdit(v);
-      } catch (error) {
-        setStatus(error.message, true);
-      }
-    }, 6));
-    details.appendChild(inner);
+    summary.textContent = "高级：直接编辑 SNBT";
+    const rawWrap = document.createElement("div");
+    rawWrap.className = "field";
+    rawArea = document.createElement("textarea");
+    rawArea.rows = 7;
+    rawArea.value = SNBT.stringify(editor.draft);
+    rawArea.addEventListener("input", () => { rawDirty = true; });
+    rawArea.addEventListener("change", () => { rawDirty = true; });
+    rawWrap.appendChild(rawArea);
+    details.append(summary, rawWrap);
     wrap.appendChild(details);
 
+    const actions = document.createElement("div");
+    actions.className = "entryEditorActions";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn small primary";
+    saveBtn.textContent = editor.index == null ? (isTask ? "添加任务条件" : "添加奖励") : "保存修改";
+    saveBtn.addEventListener("click", () => {
+      let entry;
+      if (rawDirty) {
+        try {
+          entry = SNBT.parse(rawArea.value);
+        } catch (error) {
+          setStatus(`SNBT 解析失败：${error.message}`, true);
+          return;
+        }
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          setStatus("SNBT 需要是一个对象，例如 { id: \"...\", type: \"item\", ... }", true);
+          return;
+        }
+        if (!entry.id) entry.id = editor.draft.id || newId();
+        if (!entry.type) {
+          setStatus("缺少 type 字段（任务 / 奖励类型）", true);
+          return;
+        }
+      } else {
+        entry = editor.draft;
+        if (!entry.type) {
+          setStatus("请选择或填写类型 ID", true);
+          return;
+        }
+        const checkDef = findTypeDef(editor.kind, entry.type);
+        if (checkDef) {
+          for (const f of checkDef.fields || []) {
+            if (!f.required) continue;
+            let missing;
+            if (f.kind === "item") missing = !itemStackId(entry, f.key);
+            else if (f.kind === "table") missing = !tableIdDecimal(entry[f.key]);
+            else {
+              const value = entry[f.key];
+              missing = value === undefined || value === null || (typeof value === "string" && !value.trim());
+            }
+            if (missing) {
+              setStatus(`请填写：${f.label || f.key}`, true);
+              return;
+            }
+          }
+        }
+        if (!entry.id) entry.id = newId();
+      }
+      const list = Array.isArray(editor.quest[editor.fieldKey]) ? [...editor.quest[editor.fieldKey]] : [];
+      if (editor.index == null) list.push(entry);
+      else list[editor.index] = entry;
+      editor.quest[editor.fieldKey] = list;
+      entryEditor = null;
+      commit(editor.index == null
+        ? (isTask ? "已添加任务条件，记得保存" : "已添加奖励，记得保存")
+        : "已更新条目，记得保存");
+      renderInspector();
+    });
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn small";
+    cancelBtn.textContent = "取消";
+    cancelBtn.addEventListener("click", () => {
+      entryEditor = null;
+      renderInspector();
+    });
+    actions.append(saveBtn, cancelBtn);
+    wrap.appendChild(actions);
+
+    return wrap;
+  }
+
+  function buildEntryField(editor, f, syncRaw) {
+    const draft = editor.draft;
+    const labelText = `${f.label || f.key}${f.required ? " *" : ""}`;
+
+    if (f.kind === "bool") {
+      const wrap = checkField(f.label || f.key, Boolean(draft[f.key]), (checked) => {
+        if (checked) draft[f.key] = true;
+        else delete draft[f.key];
+        syncRaw();
+      });
+      return wrap;
+    }
+
+    if (!["item", "icon", "table"].includes(f.kind)) {
+      const wrap = document.createElement("div");
+      wrap.className = "field";
+      const label = document.createElement("label");
+      label.textContent = labelText;
+      wrap.appendChild(label);
+      let control;
+      if (f.kind === "number") {
+        control = numberInput(fieldNumberValue(draft, f), (rawValue) => {
+          const text = String(rawValue).trim();
+          if (!text) {
+            delete draft[f.key];
+            syncRaw();
+            return;
+          }
+          const node = entryNumberNode(text, f.suffix);
+          if (!node) {
+            setStatus("请输入有效数字", true);
+            return;
+          }
+          if (f.min !== undefined && SNBT.asNumber(node, 0) < f.min) {
+            setStatus(`数值不能小于 ${f.min}`, true);
+            return;
+          }
+          draft[f.key] = node;
+          syncRaw();
+        }, 1);
+      } else if (f.kind === "select") {
+        const current = draft[f.key] === undefined ? "" : String(draft[f.key]);
+        control = selectInput(current, f.options || [], (value) => {
+          if (value === "") delete draft[f.key];
+          else draft[f.key] = value;
+          syncRaw();
+        });
+      } else if (f.kind === "textarea") {
+        control = textareaInput(draft[f.key] === undefined ? "" : String(draft[f.key]), (value) => {
+          if (!value.trim()) delete draft[f.key];
+          else draft[f.key] = value;
+          syncRaw();
+        }, 3);
+      } else {
+        control = textInput(draft[f.key] === undefined ? "" : String(draft[f.key]), (value) => {
+          if (!value.trim()) delete draft[f.key];
+          else draft[f.key] = value;
+          syncRaw();
+        }, { placeholder: f.placeholder || "" });
+      }
+      wrap.appendChild(control);
+      if (f.help) {
+        const help = document.createElement("span");
+        help.className = "help";
+        help.textContent = f.help;
+        wrap.appendChild(help);
+      }
+      return wrap;
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "field";
+    const label = document.createElement("label");
+    label.textContent = labelText;
+    wrap.appendChild(label);
+
+    if (f.kind === "item") {
+      const row = document.createElement("div");
+      row.className = "itemPickerRow";
+      const preview = document.createElement("div");
+      preview.className = "iconPreview";
+      const paint = () => {
+        preview.textContent = "";
+        const ctx = entryIconContext({ ...draft, [f.key]: draft[f.key] });
+        preview.appendChild(createIconInner(ctx.id, 26, ctx.nbt));
+      };
+      paint();
+      const input = textInput(itemStackId(draft, f.key), (value) => {
+        setItemStackId(draft, f.key, value.trim());
+        paint();
+        syncRaw();
+      }, { placeholder: "minecraft:apple" });
+      const pickBtn = document.createElement("button");
+      pickBtn.type = "button";
+      pickBtn.className = "btn small";
+      pickBtn.textContent = "选择";
+      pickBtn.addEventListener("click", () => {
+        openItemPicker(itemStackId(draft, f.key), (id) => {
+          input.value = id;
+          setItemStackId(draft, f.key, id);
+          paint();
+          syncRaw();
+        });
+      });
+      row.append(preview, input, pickBtn);
+      wrap.appendChild(row);
+    } else if (f.kind === "icon") {
+      const current = resolveItemIds(draft[f.key])[0] || (typeof draft[f.key] === "string" ? draft[f.key] : "");
+      const control = iconEditor(current, 28, (value) => {
+        if (value) draft[f.key] = value;
+        else delete draft[f.key];
+        syncRaw();
+      }, resolveItemIds(draft[f.key])[0]);
+      wrap.appendChild(control);
+    } else if (f.kind === "table") {
+      wrap.appendChild(buildRewardTableField(draft, f, syncRaw));
+    }
+
+    if (f.help) {
+      const help = document.createElement("span");
+      help.className = "help";
+      help.textContent = f.help;
+      wrap.appendChild(help);
+    }
+    return wrap;
+  }
+
+  function buildRewardTableField(draft, f, syncRaw) {
+    const wrap = document.createElement("div");
+    const tables = getRewardTables();
+    const current = tableIdDecimal(draft[f.key]);
+    const select = document.createElement("select");
+    const blank = document.createElement("option");
+    blank.value = "";
+    blank.textContent = "（请选择奖励表）";
+    select.appendChild(blank);
+    for (const table of tables) {
+      const option = document.createElement("option");
+      option.value = table.dec;
+      option.textContent = `${table.title}（${table.id}）`;
+      select.appendChild(option);
+    }
+    if (current && !tables.some((table) => table.dec === current)) {
+      const extra = document.createElement("option");
+      extra.value = current;
+      extra.textContent = `当前奖励表 ${current}`;
+      select.appendChild(extra);
+    }
+    const manualOpt = document.createElement("option");
+    manualOpt.value = "__manual__";
+    manualOpt.textContent = "手动输入 table_id…";
+    select.appendChild(manualOpt);
+    select.value = current || "";
+    const manual = document.createElement("input");
+    manual.type = "text";
+    manual.placeholder = "十进制数字或 16 位十六进制奖励表 ID";
+    manual.value = current;
+    manual.hidden = true;
+    manual.style.marginTop = "5px";
+    select.addEventListener("change", () => {
+      if (select.value === "__manual__") {
+        manual.hidden = false;
+        if (manual.focus) manual.focus();
+        return;
+      }
+      manual.hidden = true;
+      if (!select.value) {
+        delete draft[f.key];
+      } else {
+        const node = makeTableIdNode(select.value);
+        if (node) draft[f.key] = node;
+      }
+      syncRaw();
+    });
+    manual.addEventListener("change", () => {
+      const value = manual.value.trim();
+      if (!value) {
+        delete draft[f.key];
+        syncRaw();
+        return;
+      }
+      const dec = parseTableIdInput(value);
+      if (dec === null) {
+        setStatus("奖励表 ID 需要是十进制数字或 16 位十六进制", true);
+        return;
+      }
+      const node = makeTableIdNode(dec);
+      if (!node) {
+        setStatus("奖励表 ID 格式不正确", true);
+        return;
+      }
+      draft[f.key] = node;
+      syncRaw();
+    });
+    wrap.append(select, manual);
+    if (!tables.length) {
+      const help = document.createElement("span");
+      help.className = "help";
+      help.textContent = "当前任务书没有 reward_tables 文件，可选择“手动输入 table_id…”填写。";
+      wrap.appendChild(help);
+    }
     return wrap;
   }
 
@@ -2954,7 +3996,8 @@
   function entryIconContext(entry) {
     const entries = resolveTaskIconEntries(entry);
     if (entries.length) return entries[0];
-    const id = TASK_DEFAULT_ICONS[taskShortType(entry)] || typeIconRef(entry?.type) || "";
+    const rewardDef = findTypeDef("reward", entry?.type);
+    const id = TASK_DEFAULT_ICONS[taskShortType(entry)] || (rewardDef && rewardDef.icon) || typeIconRef(entry?.type) || "";
     return { id, nbt: null };
   }
 
@@ -3028,51 +4071,60 @@
   }
 
   function taskText(task) {
-    const type = String(task?.type || "");
+    const type = normalizedEntryType(task?.type);
     const item = entryIconId(task);
-    const count = SNBT.asNumber(task?.count ?? task?.item?.count, 0);
+    const count = SNBT.asNumber(task?.count ?? task?.item?.count ?? task?.item?.Count, 0);
     switch (type) {
       case "item":
         return `收集 ${itemEntryLabel(task?.item || task?.icon, item, count)}`;
       case "checkmark":
-        return "勾选确认";
+        return plainText(task?.title) || "勾选确认";
       case "advancement":
-        return `达成进度「${prettyId(task.advancement || "")}」`;
+        return `达成进度「${prettyId(task.advancement || "")}」${task.criterion ? `（${task.criterion}）` : ""}`;
       case "dimension":
-        return `进入维度 ${prettyId(task.dimension || "")}`;
+        return `进入维度 ${prettyId(task.dimension || task.dim || "")}`;
       case "biome":
         return `到访生物群系 ${prettyId(task.biome || "")}`;
       case "structure":
         return `找到结构 ${prettyId(task.structure || "")}`;
       case "kill":
       case "kill_entity":
-        return `击杀 ${prettyId(task.entity || "")} ×${Math.max(1, SNBT.asNumber(task.count, 1))}`;
+        return `击杀 ${prettyId(task.entity || "")} ×${Math.max(1, SNBT.asNumber(task.value ?? task.count, 1))}`;
       case "stat":
         return `统计 ${prettyId(task.stat || "")} 达到 ${SNBT.asNumber(task.value, 0)}`;
-      case "xp":
-        return `获得 ${SNBT.asNumber(task.value ?? task.amount, 0)} 点经验`;
+      case "xp": {
+        const value = SNBT.asNumber(task.value ?? task.amount, 1);
+        return task.points ? `获得 ${value} 点经验` : `达到 ${value} 级经验`;
+      }
       case "level":
         return `等级达到 ${SNBT.asNumber(task.value ?? task.amount, 0)} 级`;
       case "fluid":
         return `获取 ${SNBT.asNumber(task.amount, 0)} mB ${prettyId(task.fluid || "")}`;
       case "energy":
-        return `获得 ${SNBT.asNumber(task.amount, 0)} FE 能量`;
+      case "forge_energy":
+        return `获得 ${SNBT.asNumber(task.value ?? task.amount, 0)} FE 能量`;
+      case "tech_reborn_energy":
+        return `获得 ${SNBT.asNumber(task.value ?? task.amount, 0)} E 能量`;
       case "observation":
-        return "观察任务条件";
+        return `观察 ${prettyId(task.to_observe || "")}（类型 ${SNBT.asNumber(task.observe_type, 0)}）`;
+      case "location":
+        return `到达坐标 (${SNBT.asNumber(task.x, 0)}, ${SNBT.asNumber(task.y, 0)}, ${SNBT.asNumber(task.z, 0)})${task.dim ? ` · ${prettyId(task.dim)}` : ""}`;
       case "gamestage":
         return `解锁阶段 ${task.stage || ""}`;
+      case "questsadditions:time":
+        return `累计游戏时间 ${SNBT.asNumber(task.elapsedTime, 0)} tick`;
       default: {
         // FTB 约定：任务/奖励类型名在语言文件里是 ftbquests.task.<ns>.<name>（冒号换成点）
-        const name = typeDisplayName("task", type);
-        return name || type || "未知任务条件";
+        const name = typeDisplayName("task", task?.type);
+        return name || task?.type || "未知任务条件";
       }
     }
   }
 
   function rewardText(reward) {
-    const type = String(reward?.type || "");
+    const type = normalizedEntryType(reward?.type);
     const item = entryIconId(reward);
-    const count = SNBT.asNumber(reward?.count ?? reward?.item?.count, 0);
+    const count = SNBT.asNumber(reward?.count ?? reward?.item?.count ?? reward?.item?.Count, 0);
     switch (type) {
       case "item":
         return itemEntryLabel(reward?.item || reward?.icon, item, count);
@@ -3080,23 +4132,32 @@
         const amount = SNBT.asNumber(reward.xp ?? reward.amount ?? reward.count, 0);
         return reward.levels ? `${amount} 级经验` : `${amount} 点经验`;
       }
+      case "xp_levels":
+        return `${SNBT.asNumber(reward.xp_levels ?? reward.value ?? reward.amount, 0)} 级经验`;
       case "choice":
-        return `自选奖励 ×${SNBT.asNumber(reward.count, 1)}`;
+        return `自选奖励${tableTitleSuffix(reward.table_id)} ×${SNBT.asNumber(reward.count, 1)}`;
       case "random":
-        return `随机奖励 ×${SNBT.asNumber(reward.count, 1)}`;
+        return `随机奖励${tableTitleSuffix(reward.table_id)} ×${SNBT.asNumber(reward.count, 1)}`;
       case "all_table":
-        return "奖励表全部内容";
+        return `奖励表全部内容${tableTitleSuffix(reward.table_id)}`;
       case "loot":
-        return "战利品袋";
+        return `战利品袋${tableTitleSuffix(reward.table_id)}`;
       case "stage":
-        return `解锁阶段 ${reward.stage || ""}`;
-      case "command":
-        return "执行命令奖励";
-      case "toast":
-        return "提示消息";
+      case "gamestage":
+        return `${reward.remove ? "移除" : "解锁"}阶段 ${reward.stage || ""}`;
+      case "command": {
+        const title = plainText(reward.title);
+        return title ? `命令奖励：${title}` : "执行命令奖励";
+      }
+      case "toast": {
+        const title = plainText(reward.title);
+        return title ? `提示消息：${title}` : "提示消息";
+      }
+      case "advancement":
+        return `授予进度「${prettyId(reward.advancement || "")}」`;
       default: {
-        const name = typeDisplayName("reward", type);
-        return name || type || "奖励";
+        const name = typeDisplayName("reward", reward?.type);
+        return name || reward?.type || "奖励";
       }
     }
   }
