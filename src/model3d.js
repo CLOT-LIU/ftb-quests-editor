@@ -1008,6 +1008,38 @@
     return { quads: buildStandardQuads(model), model };
   }
 
+  // Supplementaries 末影人头（EndermanSkullModel，64x32 实体贴图）：
+  // 头盒 -4..4 × -8..0 × -4..4、texOffs(0,0)，与标准头颅头盒及 UV 布局一致；
+  // 基础贴图的眼睛位置是白色占位，游戏里再叠加 enderman_head_eyes 发光贴图显示紫色眼睛，
+  // 这里用略向外偏移的正面薄片还原叠层，避免白眼下错或 Z-fighting。
+  async function buildSupplementariesEndermanHeadModel(res) {
+    let itemGui = null;
+    const data = await res.modelData("supplementaries", "item/enderman_head");
+    if (data && data.found) itemGui = data.display?.gui || null;
+    const gui = { ...BLOCK_GUI, ...(itemGui || {}) };
+    const head = buildSkullElement({ height: 32 });
+    const uScale = 16 / 64;
+    const vScale = 16 / 32;
+    const eyes = {
+      from: [4, 0, 4],
+      to: [12, 8, 12.02],
+      faces: {
+        south: { texture: "#eyes", uv: [8 * uScale, 8 * vScale, 16 * uScale, 16 * vScale] },
+      },
+    };
+    const model = {
+      elements: [head, eyes],
+      textures: {
+        skull: "supplementaries:entity/enderman_head",
+        eyes: "supplementaries:entity/enderman_head_eyes",
+      },
+      rotation: Array.isArray(gui.rotation) ? gui.rotation : BLOCK_GUI.rotation,
+      guiScale: Array.isArray(gui.scale) ? gui.scale : BLOCK_GUI.scale,
+      tints: null,
+    };
+    return { quads: buildStandardQuads(model), model };
+  }
+
   // 原版盾牌（item/shield 是 builtin/entity，BEWLR 用 ShieldModel 渲染）：
   // 还原 ShieldModel.createLayer() 的 plate / handle 两个盒（实体模型 64x64 贴图布局），
   // 默认无 NBT 时正面用 entity/shield_base_nopattern（带金属包的木盾面），背面是木板。
@@ -1970,6 +2002,14 @@
         const quads = buildStandardQuads(box.model);
         applyItemTints(box.model, quads, itemId, res, nbt);
         const url = await renderQuads(quads, box.model, res);
+        if (url) return finish(url);
+      }
+    }
+    // Supplementaries 末影人头（builtin/entity，EndermanSkullModel 实体几何 + 自定义贴图）
+    if (ns === "supplementaries" && name === "enderman_head") {
+      const skull = await buildSupplementariesEndermanHeadModel(res);
+      if (skull) {
+        const url = await renderQuads(skull.quads, skull.model, res);
         if (url) return finish(url);
       }
     }

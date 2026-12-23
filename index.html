@@ -10,7 +10,7 @@
     <div class="app">
       <header class="topbar">
         <div class="brand">
-          <div class="logo">FTB<span>QUESTS</span></div>
+          <div class="logo" title="基于 Jasons-impart/ftb-quests-editor 初始版本继续开发">FTB<span>QUESTS</span></div>
           <div class="brandText">
             <strong id="packTitle">未载入任务书</strong>
             <span id="packSubtitle">选择 config/ftbquests/quests 文件夹开始</span>
@@ -18,19 +18,26 @@
         </div>
         <div class="actions">
           <span id="textureBadge" class="textureBadge" title="整合包纹理索引状态">纹理：未索引</span>
+          <button id="focusBtn" class="btn" title="专注画布（隐藏两侧栏）" aria-pressed="false">专注</button>
           <button id="diagnosticsBtn" class="btn" title="查看图标渲染诊断信息（缺失贴图、未染色、模型警告等）">图标诊断</button>
           <button id="openFolderBtn" class="btn">打开文件夹</button>
           <button id="openPackBtn" class="btn primary" title="选择整合包版本目录，自动索引 mods / kubejs 里的纹理并载入任务书">打开整合包</button>
           <button id="refreshBtn" class="btn" title="重新从磁盘读取任务书（游戏内或 AI 改过任务之后用，保留纹理索引与视角）；按住 Shift 点击会连纹理一起重新索引">刷新</button>
-          <label class="btn fileButton" title="兼容模式：选择 quests 文件夹中的文件">
-            导入文件
-            <input id="fileInput" type="file" webkitdirectory multiple hidden>
-          </label>
-          <button id="sampleBtn" class="btn">载入示例</button>
           <span class="divider"></span>
-          <button id="saveCurrentBtn" class="btn">保存当前</button>
-          <button id="saveAllBtn" class="btn primary">保存全部</button>
-          <button id="downloadCurrentBtn" class="btn">下载当前</button>
+          <button id="saveAllBtn" class="btn primary" title="保存所有已修改的章节文件 (Ctrl+S)">保存全部</button>
+          <div class="menuWrap">
+            <button id="moreMenuBtn" class="btn" title="更多操作" aria-haspopup="menu" aria-expanded="false">更多 ▾</button>
+            <div id="moreMenu" class="menu hidden" role="menu">
+              <button id="saveCurrentBtn" class="menuItem" role="menuitem">保存当前章节</button>
+              <button id="downloadCurrentBtn" class="menuItem" role="menuitem">下载当前章节</button>
+              <div class="menuDivider"></div>
+              <label class="menuItem fileButton" role="menuitem" title="兼容模式：选择 quests 文件夹中的文件">
+                导入文件夹文件
+                <input id="fileInput" type="file" webkitdirectory multiple hidden>
+              </label>
+              <button id="sampleBtn" class="menuItem" role="menuitem">载入示例任务书</button>
+            </div>
+          </div>
         </div>
       </header>
 

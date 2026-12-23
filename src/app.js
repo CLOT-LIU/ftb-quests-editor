@@ -45,6 +45,7 @@
     showTitles: true,
     showGrid: true,
     showRuler: false,
+    focusCanvas: false,
     collapsedGroups: new Set(),
     rootHandle: null,      // quests 目录句柄，刷新时重读用
     packHandle: null       // 整合包根目录句柄，完整刷新时重扫纹理用（直接选 quests 目录时为 null）
@@ -69,9 +70,9 @@
   /* ================= 初始化 ================= */
   function init() {
     [
-      "packTitle", "packSubtitle", "textureBadge", "diagnosticsBtn", "openFolderBtn", "openPackBtn", "refreshBtn", "fileInput", "sampleBtn", "saveCurrentBtn",
+      "packTitle", "packSubtitle", "textureBadge", "focusBtn", "diagnosticsBtn", "openFolderBtn", "openPackBtn", "refreshBtn", "fileInput", "sampleBtn", "saveCurrentBtn",
       "assetHint", "assetHintBtn",
-      "saveAllBtn", "downloadCurrentBtn", "chapterCount", "chapterSearch", "chapterList", "stats",
+      "saveAllBtn", "downloadCurrentBtn", "moreMenuBtn", "moreMenu", "chapterCount", "chapterSearch", "chapterList", "stats",
       "chapterTitle", "chapterSub", "fitBtn", "zoomOutBtn", "zoomLabel", "zoomInBtn",
       "toggleTitlesBtn", "toggleGridBtn", "toggleRulerBtn", "addQuestBtn", "duplicateQuestBtn", "deleteQuestBtn",
       "viewport", "gridLayer", "rulerLayer", "world", "imagesLayer", "links", "shapes", "nodesLayer",
@@ -144,15 +145,31 @@
       event.preventDefault();
     });
     el.diagnosticsBtn.addEventListener("click", openDiagnosticsPanel);
+    el.focusBtn.addEventListener("click", toggleFocusCanvas);
     el.openFolderBtn.addEventListener("click", openFolder);
     el.openPackBtn.addEventListener("click", openPack);
     el.refreshBtn.addEventListener("click", (event) => refresh(event.shiftKey));
     el.assetHintBtn.addEventListener("click", openPack);
-    el.fileInput.addEventListener("change", importFiles);
-    el.sampleBtn.addEventListener("click", loadSample);
-    el.saveCurrentBtn.addEventListener("click", saveCurrent);
+    el.fileInput.addEventListener("change", () => { closeMoreMenu(); importFiles(); });
+    el.sampleBtn.addEventListener("click", () => { closeMoreMenu(); loadSample(); });
+    el.saveCurrentBtn.addEventListener("click", () => { closeMoreMenu(); saveCurrent(); });
     el.saveAllBtn.addEventListener("click", saveAll);
-    el.downloadCurrentBtn.addEventListener("click", downloadCurrent);
+    el.downloadCurrentBtn.addEventListener("click", () => { closeMoreMenu(); downloadCurrent(); });
+    el.moreMenuBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggleMoreMenu();
+    });
+    el.moreMenu.addEventListener("click", (event) => {
+      if (event.target.closest("button")) closeMoreMenu();
+    });
+    document.addEventListener("click", (event) => {
+      if (!event.target.closest(".menuWrap")) closeMoreMenu();
+    });
+    window.addEventListener("beforeunload", (event) => {
+      if (!hasDirtyFiles()) return;
+      event.preventDefault();
+      event.returnValue = "";
+    });
 
     el.chapterSearch.addEventListener("input", () => {
       state.search = el.chapterSearch.value.trim().toLowerCase();
@@ -673,6 +690,12 @@
       const visible = group.chapters.filter((chapter) => groupMatched || matchChapter(chapter));
       if (query && !visible.length) continue;
       el.chapterList.appendChild(groupBlock(group, visible, Boolean(query) ? false : state.collapsedGroups.has(group.id)));
+    }
+    if (query && !el.chapterList.children.length) {
+      const empty = document.createElement("div");
+      empty.className = "groupEmpty";
+      empty.textContent = "没有匹配的章节或任务";
+      el.chapterList.appendChild(empty);
     }
 
     el.chapterList.scrollTop = scrollTop;
@@ -1533,15 +1556,27 @@
 
   function onKeyDown(event) {
     const tag = (document.activeElement?.tagName || "").toLowerCase();
-    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    const typing = tag === "input" || tag === "textarea" || tag === "select";
+    const ctrl = event.ctrlKey || event.metaKey;
+    const k = event.key.toLowerCase();
+    // Ctrl+S 在输入框里也生效，保存全部已修改文件
+    if (ctrl && k === "s") {
+      event.preventDefault();
+      saveAll();
+      return;
+    }
+    if (typing) return;
     // 移动预览期间：Esc 取消，其余编辑快捷键屏蔽（Shift/Ctrl 修饰键放行）
     if (movePreview) {
       if (event.key === "Escape") { event.preventDefault(); cancelMovePreview(); }
       else if (event.key !== "Shift" && event.key !== "Control" && event.key !== "Alt") event.preventDefault();
       return;
     }
-    const ctrl = event.ctrlKey || event.metaKey;
-    const k = event.key.toLowerCase();
+    if (event.key === "Escape" && !el.moreMenu.classList.contains("hidden")) {
+      event.preventDefault();
+      closeMoreMenu();
+      return;
+    }
 
     // F5：重新读盘（Shift+F5 = 连纹理一起重扫），避免浏览器刷新丢掉目录授权
     if (event.key === "F5") {
@@ -3189,6 +3224,19 @@
     if (el.inspectorTarget) el.inspectorTarget.textContent = "图标诊断";
     if (!el.inspectorContent) return;
     el.inspectorContent.textContent = "";
+    const nav = document.createElement("div");
+    nav.className = "inspectorNav";
+    const navLabel = document.createElement("span");
+    navLabel.className = "inspectorNavLabel";
+    navLabel.textContent = "当前显示图标渲染诊断";
+    const back = document.createElement("button");
+    back.type = "button";
+    back.className = "btn small";
+    back.textContent = "返回属性";
+    back.title = "关闭诊断并返回当前选中对象的属性";
+    back.addEventListener("click", renderInspector);
+    nav.append(navLabel, back);
+    el.inspectorContent.appendChild(nav);
     const { panel, body } = makePanel("图标渲染诊断");
     const addSection = (title, items, emptyText) => {
       const sec = document.createElement("div");
@@ -3469,8 +3517,16 @@
     await saveFile(state.selectedChapter.__file);
   }
 
+  function dirtyFiles() {
+    return [...state.files.values()].filter((file) => file.dirty);
+  }
+
+  function hasDirtyFiles() {
+    return dirtyFiles().length > 0;
+  }
+
   async function saveAll() {
-    const dirty = [...state.files.values()].filter((file) => file.dirty);
+    const dirty = dirtyFiles();
     if (!dirty.length) return;
     for (const file of dirty) await saveFile(file);
     setStatus(`已保存 ${dirty.length} 个文件`);
@@ -3511,13 +3567,49 @@
     const hasChapter = Boolean(state.selectedChapter);
     const hasQuest = Boolean(selectedQuest());
     const anySelected = state.selectedQuestIds.size > 0;
+    const dirtyCount = dirtyFiles().length;
     el.saveCurrentBtn.disabled = !hasChapter;
     el.downloadCurrentBtn.disabled = !hasChapter;
-    el.saveAllBtn.disabled = ![...state.files.values()].some((file) => file.dirty);
+    el.saveAllBtn.disabled = !dirtyCount;
+    el.saveAllBtn.textContent = dirtyCount ? `保存全部 (${dirtyCount})` : "保存全部";
+    el.saveAllBtn.classList.toggle("dirty", dirtyCount > 0);
     el.addQuestBtn.disabled = !hasChapter;
     el.duplicateQuestBtn.disabled = !hasQuest;
     el.deleteQuestBtn.disabled = !anySelected;
     if (el.toggleRulerBtn) el.toggleRulerBtn.classList.toggle("on", state.showRuler);
+    const packTitle = plainText(state.data?.title);
+    document.title = `${dirtyCount ? "● " : ""}${packTitle ? `${packTitle} - ` : ""}FTB Quests 任务书编辑器`;
+  }
+
+  function toggleMoreMenu() {
+    const open = el.moreMenu.classList.contains("hidden");
+    el.moreMenu.classList.toggle("hidden", !open);
+    el.moreMenuBtn.setAttribute("aria-expanded", String(open));
+  }
+
+  function closeMoreMenu() {
+    if (!el.moreMenu || el.moreMenu.classList.contains("hidden")) return;
+    el.moreMenu.classList.add("hidden");
+    el.moreMenuBtn.setAttribute("aria-expanded", "false");
+  }
+
+  function toggleFocusCanvas() {
+    // 侧栏显隐会改变画布宽度：记录画布中心对应的世界坐标，切换后保持视野中心不跳变
+    const before = el.viewport.getBoundingClientRect();
+    const centerX = (before.width / 2 - state.panX) / state.zoom;
+    const centerY = (before.height / 2 - state.panY) / state.zoom;
+    state.focusCanvas = !state.focusCanvas;
+    const app = document.querySelector(".app");
+    if (app) app.classList.toggle("focus-canvas", state.focusCanvas);
+    el.focusBtn.classList.toggle("on", state.focusCanvas);
+    el.focusBtn.setAttribute("aria-pressed", String(state.focusCanvas));
+    el.focusBtn.textContent = state.focusCanvas ? "退出专注" : "专注";
+    el.focusBtn.title = state.focusCanvas ? "退出专注画布（恢复两侧栏）" : "专注画布（隐藏两侧栏）";
+    const after = el.viewport.getBoundingClientRect();
+    state.panX = after.width / 2 - centerX * state.zoom;
+    state.panY = after.height / 2 - centerY * state.zoom;
+    applyTransform();
+    setStatus(state.focusCanvas ? "已进入专注画布，再次点击「退出专注」恢复两侧栏" : "已恢复两侧栏");
   }
 
   function selectedQuest() {
