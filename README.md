@@ -7,11 +7,6 @@
 
 本项目基于 [Jasons-impart/ftb-quests-editor](https://github.com/Jasons-impart/ftb-quests-editor) 初始版本开发，并在此基础上新增了资源索引、3D 模型与图标渲染、图形化条件/奖励编辑、界面优化、命令行工具及大量修复。
 
-- 原项目：<https://github.com/Jasons-impart/ftb-quests-editor>
-- 初始提交：`3e080b6`（[查看提交](https://github.com/Jasons-impart/ftb-quests-editor/commit/3e080b682fa74eb0ef611cb4a7e7cc041cde1351)，作者 `AzureCrab <wanquan.wu.ca@gmail.com>` / GitHub `wanquanw`）
-
-感谢原作者提供的初始版本。
-
 ## 主要功能
 
 - **任务书查看与编辑**：章节 / 分组浏览、任务节点拖拽、属性编辑、依赖连线与跳转链接。
@@ -80,16 +75,16 @@ ftb-quests-editor/
 - 悬停任务弹出游戏内样式详情：标题、副标题、描述（解析 `&` 颜色代码）、任务条件与奖励列表。
 - 章节里的 `quest_links` 会画成节点；链接没有图标时使用被指向任务的图标与标题，**双击**链接节点可跳转。
 
-| 操作 | 方式 |
-| --- | --- |
-| 新建任务 | 双击空白处，或按 `N` |
-| 删除选中 | `Delete` |
-| 取消选中 | `Esc` |
-| 适配画布 | `F`（同时纳入任务节点、跳转链接与章节装饰图） |
-| 刷新任务书 | `F5` 或点击「刷新」；`Shift` + 点击会重建纹理索引 |
-| 保存全部 | `Ctrl+S` 或点击「保存全部」 |
-| 移动节点 | 拖动任务节点，按 0.25 格吸附 |
-| 缩放 / 平移 | 滚轮缩放；拖拽空白平移 |
+| 操作      | 方式                               |
+| ------- | -------------------------------- |
+| 新建任务    | 双击空白处，或按 `N`                     |
+| 删除选中    | `Delete`                         |
+| 取消选中    | `Esc`                            |
+| 适配画布    | `F`（同时纳入任务节点、跳转链接与章节装饰图）         |
+| 刷新任务书   | `F5` 或点击「刷新」；`Shift` + 点击会重建纹理索引 |
+| 保存全部    | `Ctrl+S` 或点击「保存全部」               |
+| 移动节点    | 拖动任务节点，按 0.25 格吸附                |
+| 缩放 / 平移 | 滚轮缩放；拖拽空白平移                      |
 
 ## 图标与模型渲染
 
@@ -118,7 +113,7 @@ ftb-quests-editor/
 
 - 有 `elements`、`builtin` 或自定义 loader 的模型交由 3D 渲染器，按 Blockbench / 原版语义解析 `elements/faces/uv/rotation`（支持 `rescale`、`inflate`、缺失 UV 推导、`texture_size` 规则）与 `display.gui` 视角。
 - 使用 Z-buffer 软件光栅化逐像素渲染（2× 超采样、半透明按面深度混合、UV 越界 clamp-to-edge）。
-- 已支持：`block/cube*`、`orientable*`、`cross` 等内置父模型；Forge OBJ（`v/vt/vn/usemtl`）；`forge:composite`；精妙存储木桶（普通桶与 1~4 格限类桶，支持部件组合模型）与精妙背包；GeckoLib geo（嵌套骨骼父链、`mirror`）；原版头颅 / 龙首 / 盾牌、HMAG 模组盾牌、LandsofIcaria 亡灵头骨、Supplementaries 末影人头（含发光眼睛叠层）；Supplementaries 罐子、笼子与各色旗帜；Lootr 箱子、精妙存储箱子（按 NBT `woodType` 与等级叠加木纹底图和装饰层）、Quark 变种箱子、Aquaculture 海神恩惠、Aquaculture 钓具箱、Ars Nouveau 蕴木箱、FramedBlocks 框架箱；原版各色旗帜（按染料色染色）；内置兜底资源中的 Dungeons Gear 等 2D/3D 物品模型。
+- 已支持：`block/cube*`、`orientable*`、`cross` 等内置父模型；Forge OBJ（`v/vt/vn/usemtl`）；`forge:composite`；精妙存储木桶（普通桶与 1\~4 格限类桶，支持部件组合模型）与精妙背包；GeckoLib geo（嵌套骨骼父链、`mirror`）；原版头颅 / 龙首 / 盾牌、HMAG 模组盾牌、LandsofIcaria 亡灵头骨、Supplementaries 末影人头（含发光眼睛叠层）；Supplementaries 罐子、笼子与各色旗帜；Lootr 箱子、精妙存储箱子（按 NBT `woodType` 与等级叠加木纹底图和装饰层）、Quark 变种箱子、Aquaculture 海神恩惠、Aquaculture 钓具箱、Ars Nouveau 蕴木箱、FramedBlocks 框架箱；原版各色旗帜（按染料色染色）；内置兜底资源中的 Dungeons Gear 等 2D/3D 物品模型。
 
 ### 占位与诊断
 
