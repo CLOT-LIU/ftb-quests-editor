@@ -843,9 +843,27 @@
     return null;
   }
 
-  // 和游戏一致：没有标题时依次用副标题、第一个任务目标的标题
+  // 和游戏一致：任务没有标题时用第一个任务条件的标题兜底（副标题是单独显示的，不参与兜底）。
+  // 条件自己也没有标题时：物品条件用物品名（数量 >1 时加 "Nx " 前缀），其它类型用类型名称。
+  function taskTitle(task) {
+    if (!task) return "";
+    const own = plainText(task.title || "").trim();
+    if (own) return task.title;
+    const type = normalizedEntryType(task.type);
+    if (type === "item") {
+      const id = entryIconId(task);
+      if (!id) return "";
+      const count = SNBT.asNumber(task?.count ?? task?.item?.count ?? task?.item?.Count, 1);
+      const name = itemName(id);
+      return count > 1 ? `${count}x ${name}` : name;
+    }
+    const def = findTypeDef("task", type);
+    return def ? def.label : prettyId(type || "task");
+  }
+
   function questTitle(quest) {
-    return quest.title || quest.subtitle || (quest.tasks || [])[0]?.title || "未命名任务";
+    const own = plainText(quest.title || "").trim();
+    return own ? quest.title : (taskTitle((quest.tasks || [])[0]) || "未命名任务");
   }
 
   function renderImage(image) {
@@ -935,7 +953,9 @@
     const cy = toWorldY(quest.y);
     const diameter = Math.max(22, CFG.CELL * questSize(quest) * elemScale());
     const target = isLink ? findQuestById(quest.linked_quest) : null;
-    const shape = isLink ? "rsquare" : shapeOf(quest, chapter);
+    // 跳转链接默认圆角方形，与游戏一致；链接自己设置了形状时以设置为准
+    const linkShape = String(quest.shape || "").trim();
+    const shape = isLink ? (linkShape && linkShape !== "default" ? linkShape : "rsquare") : shapeOf(quest, chapter);
     const { base: baseShape, important } = shapeInfo(shape);
     // FTB 的 "none" 形状（QuestShape.shouldDraw=false）在游戏里不绘制外框
     const shapeNone = baseShape === "none";
@@ -972,7 +992,20 @@
     const iconPx = Math.max(14, Math.round(diameter * CFG.ICON_SCALE));
     iconWrap.dataset.icon = rawIcon;
     iconWrap.appendChild(createIconInner(rawIcon, iconPx, iconEntry ? iconEntry.nbt : null));
-    if (isLink) iconWrap.classList.add("linkIcon");
+    const badgePx = Math.max(9, Math.round((diameter * 3) / 8));
+    if (isLink) {
+      iconWrap.classList.add("linkIcon");
+      // 与游戏 QuestLinkButton / QuestButton 的叠加一致：左下角是链接角标，
+      // 右下角是锁角标（编辑器没有玩家进度，目标任务的依赖一律视为未完成）
+      appendNodeBadge(iconWrap, "linkBadge", "ftbquests:textures/gui/link.png", badgePx, "跳转链接");
+      if (!target || (target.quest.dependencies || []).length > 0) {
+        appendNodeBadge(iconWrap, "lockBadge", "ftbquests:textures/gui/quest_locked.png", badgePx,
+          target ? "目标任务的依赖尚未完成" : "跳转目标不存在");
+      }
+    } else if ((quest.dependencies || []).length > 0) {
+      // 普通任务同理：有前置依赖的任务在依赖未完成时显示锁角标（编辑器没有玩家进度，按未完成处理）
+      appendNodeBadge(iconWrap, "lockBadge", "ftbquests:textures/gui/quest_locked.png", badgePx, "前置任务尚未完成");
+    }
     el.nodesLayer.appendChild(iconWrap);
 
     // 多个任务条件时轮流显示各自物品图标（显式 icon 的任务不轮播）
@@ -989,7 +1022,7 @@
     label.className = "nodeLabel";
     if (isLink) label.classList.add("linkLabel");
     label.innerHTML = parseMc(isLink
-      ? (target ? questTitle(target.quest) : "跳转链接（目标不存在）")
+      ? (String(quest.title || "").trim() ? quest.title : (target ? questTitle(target.quest) : "跳转链接（目标不存在）"))
       : questTitle(quest));
     label.style.left = `${cx}px`;
     label.style.top = `${cy + diameter / 2 + 5}px`;
@@ -1000,7 +1033,7 @@
     iconWrap.addEventListener("pointerdown", (event) => startQuestDrag(event, quest));
     iconWrap.addEventListener("pointerenter", (event) => {
       shapeEl.classList.add("hoverShape");
-      scheduleTooltip(isLink && target ? target.quest : quest, event);
+      scheduleTooltip(isLink ? (target ? target.quest : { title: "跳转链接（目标不存在）" }) : quest, event);
     });
     iconWrap.addEventListener("pointermove", (event) => moveTooltip(event));
     iconWrap.addEventListener("pointerleave", () => {
@@ -1713,7 +1746,7 @@
 
     const title = document.createElement("div");
     title.className = "ttTitle";
-    title.innerHTML = parseMc(quest.title || "未命名任务");
+    title.innerHTML = parseMc(questTitle(quest));
     box.appendChild(title);
 
     if (quest.subtitle) {
@@ -2682,14 +2715,19 @@
     coordInputs = null;
 
     body.appendChild(field("任务 ID", textInput(quest.id || "", (v) => setQuestId(quest, v))));
-    body.appendChild(field("标题", textInput(quest.title || "", (v) => setValue(quest, "title", v))));
+    body.appendChild(field("标题（留空则显示第一个任务条件的名称，物品条件显示物品名）",
+      textInput(quest.title || "", (v) => setValue(quest, "title", v), { placeholder: plainText(taskTitle((quest.tasks || [])[0])) })));
     body.appendChild(field("副标题", textInput(quest.subtitle || "", (v) => setValue(quest, "subtitle", v))));
 
     const iconField = document.createElement("div");
     iconField.className = "field";
     const iconLabel = document.createElement("label");
     iconLabel.textContent = "图标（物品 ID，留空则用首个任务物品）";
-    iconField.append(iconLabel, iconEditor(normalizeItemId(quest.icon), 30, (id) => setValue(quest, "icon", id), resolveItemIds(quest.icon)[0]));
+    // 图标留空时预览也要跟画布节点一致：显示首个任务物品（包括 Item Filters 展开后的物品）
+    const ownIcon = resolveItemEntries(quest.icon)[0] || null;
+    const fallbackIcon = ownIcon || questIconEntries(quest)[0] || null;
+    iconField.append(iconLabel, iconEditor(normalizeItemId(quest.icon), 30, (id) => setValue(quest, "icon", id),
+      fallbackIcon ? fallbackIcon.id : "", fallbackIcon ? fallbackIcon.nbt : null));
     body.appendChild(iconField);
 
     const posRow = document.createElement("div");
@@ -3347,16 +3385,16 @@
   }
 
   // previewId 可选：用于 custom_icon 等输入框里是物品 id、预览要显示解析后的纹理
-  function iconEditor(currentId, px, onCommit, previewId) {
+  function iconEditor(currentId, px, onCommit, previewId, previewNbt = null) {
     const wrap = document.createElement("div");
     wrap.className = "iconRow";
     const preview = document.createElement("div");
     preview.className = "iconPreview";
-    const paint = (id) => {
+    const paint = (id, nbt = null) => {
       preview.textContent = "";
-      preview.appendChild(createIconInner(id, px - 4));
+      preview.appendChild(createIconInner(id, px - 4, nbt));
     };
-    paint(previewId || currentId);
+    paint(previewId || currentId, previewNbt);
     const input = textInput(currentId, (v) => {
       const id = v.trim();
       paint(id);
@@ -3621,18 +3659,81 @@
   }
 
   function buildLinkPanel(link) {
-    const { panel, body } = makePanel("跳转链接");
+    const { panel, body } = makePanel(`跳转链接 · ${link.id}`);
     const target = findQuestById(link.linked_quest);
-    const note = document.createElement("p");
-    note.className = "empty";
+
+    // 目标信息 + 直接打开目标任务（到目标章节选中它，在那边编辑任务属性）
+    const targetField = document.createElement("div");
+    targetField.className = "field";
+    const targetLabel = document.createElement("label");
+    targetLabel.textContent = "被指向的目标任务";
+    const targetRow = document.createElement("div");
+    targetRow.className = "linkTargetRow";
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "btn small";
+    openBtn.textContent = "打开目标任务";
+    openBtn.disabled = !target;
+    openBtn.title = target ? "切换到目标任务所在章节并选中它" : "目标任务不存在，无法打开";
+    openBtn.addEventListener("click", () => jumpToQuest(link.linked_quest));
+    const targetInfo = document.createElement("div");
+    targetInfo.className = "inlineMeta";
     if (target) {
       const where = target.chapter === state.selectedChapter ? "本章节" : `章节「${plainText(target.chapter.title || target.chapter.__name)}」`;
-      note.innerHTML = `双击画布上的这个节点会跳转到${where}的任务「${escapeHtml(plainText(questTitle(target.quest)))}」。单击只是选中，拖动节点可以调整它的位置。`;
+      targetInfo.textContent = `${where} · ${plainText(questTitle(target.quest))}`;
     } else {
-      note.textContent = `目标任务 ${String(link.linked_quest)} 已不存在（可能被删除）。`;
+      targetInfo.textContent = `目标任务 ${String(link.linked_quest || "（未设置）")} 不存在`;
     }
+    targetRow.append(openBtn, targetInfo);
+    targetField.append(targetLabel, targetRow);
+    body.appendChild(targetField);
+
+    body.appendChild(field("目标任务 ID",
+      textInput(String(link.linked_quest || ""), (v) => setLinkTarget(link, v), { placeholder: "544FFD8F98E83BED" })));
+
+    body.appendChild(field("标题（留空则显示目标任务标题）",
+      textInput(link.title || "", (v) => setValue(link, "title", v),
+        { placeholder: target ? plainText(questTitle(target.quest)) : "跳转链接" })));
+
+    const iconField = document.createElement("div");
+    iconField.className = "field";
+    const iconLabel = document.createElement("label");
+    iconLabel.textContent = "图标（物品 ID，留空则用目标任务图标）";
+    const ownIcon = resolveItemEntries(link.icon)[0] || null;
+    const fallbackIcon = ownIcon || (target ? questIconEntries(target.quest)[0] : null);
+    iconField.append(iconLabel, iconEditor(normalizeItemId(link.icon), 30, (id) => setValue(link, "icon", id),
+      fallbackIcon ? fallbackIcon.id : "", fallbackIcon ? fallbackIcon.nbt : null));
+    body.appendChild(iconField);
+
+    const posRow = document.createElement("div");
+    posRow.className = "row";
+    posRow.append(
+      field("X 坐标", numberInput(SNBT.asNumber(link.x, 0), (v) => setNumber(link, "x", v, "d"), 0.25)),
+      field("Y 坐标", numberInput(SNBT.asNumber(link.y, 0), (v) => setNumber(link, "y", v, "d"), 0.25))
+    );
+    body.appendChild(posRow);
+
+    const sizeRow = document.createElement("div");
+    sizeRow.className = "row";
+    sizeRow.append(
+      field("大小 size", numberInput(SNBT.asNumber(link.size, 1), (v) => setNumber(link, "size", v, "d"), 0.25)),
+      field("形状", selectInput(String(link.shape || ""), SHAPES, (v) => setMaybe(link, "shape", v)))
+    );
+    body.appendChild(sizeRow);
+
+    const note = document.createElement("p");
+    note.className = "empty";
+    note.textContent = "跳转链接节点：双击画布上的节点会跳到目标任务，拖动可调整位置；点上方「打开目标任务」可切到目标章节直接编辑任务属性。";
     body.appendChild(note);
     return panel;
+  }
+
+  function setLinkTarget(link, value) {
+    const next = String(value || "").trim();
+    if (next) link.linked_quest = next;
+    else delete link.linked_quest;
+    commit("跳转链接目标已修改，记得保存");
+    renderInspector();
   }
 
   function escapeHtml(text) {
@@ -3707,6 +3808,29 @@
       return [res.key(ns, name)];
     }
     return [res.key(ns, `item/${name}`), res.key(ns, `block/${name}`)];
+  }
+
+  // 节点角标（跳转链接 / 锁）：按 FTB 的 gui/link.png、gui/quest_locked.png 贴图绘制
+  function appendNodeBadge(parent, cls, ref, px, title) {
+    const res = window.MCResources;
+    if (!res) return;
+    const parsed = res.parseRef(ref);
+    const key = parsed ? res.key(parsed.ns, parsed.path) : "";
+    if (!key || !res.has(key)) return;
+    const wrap = document.createElement("div");
+    wrap.className = `nodeBadge ${cls}`;
+    wrap.style.width = `${px}px`;
+    wrap.style.height = `${px}px`;
+    if (title) wrap.title = title;
+    const img = document.createElement("img");
+    img.decoding = "async";
+    img.alt = "";
+    (typeof res.displayUrl === "function" ? res.displayUrl(key) : res.blobUrl(key)).then((url) => {
+      if (url) img.src = url;
+      else wrap.remove();
+    }, () => wrap.remove());
+    wrap.appendChild(img);
+    parent.appendChild(wrap);
   }
 
   function createIconInner(id, px, nbt = null) {

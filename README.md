@@ -37,7 +37,7 @@ ftb-quests-editor/
 ├─ index.html              编辑器入口页面
 ├─ src/                    前端源码（纯静态，无构建步骤）
 │  ├─ snbt.js              SNBT 解析与序列化
-│  ├─ fallback_assets.js   已移除模组任务物品的内置兜底模型/贴图（Dungeons Gear 等）
+│  ├─ fallback_assets.js   内置兜底模型/贴图（已移除模组物品、Forge 流体桶与液体遮罩等）
 │  ├─ resources.js         整合包资源索引（纹理/模型/语言/标签/进度）
 │  ├─ model3d.js           模型解析与 3D 光栅化图标渲染
 │  ├─ textanimator.js      文本排版与富文本效果
@@ -73,7 +73,9 @@ ftb-quests-editor/
 - 左侧章节栏按 `chapter_groups.snbt` 分组展示，分组标题可点击折叠；搜索无结果时会显示提示。
 - 任务节点按 `shape` 渲染为圆形 / 方形 / 圆角方形 / 菱形 / 六边形 / 八边形，颜色与选中状态参照游戏内。
 - 悬停任务弹出游戏内样式详情：标题、副标题、描述（解析 `&` 颜色代码）、任务条件与奖励列表。
-- 章节里的 `quest_links` 会画成节点；链接没有图标时使用被指向任务的图标与标题，**双击**链接节点可跳转。
+- 章节里的 `quest_links` 会画成节点，并叠加与游戏一致的角标：左下角是链接角标（`ftbquests:textures/gui/link.png`），右下角是锁角标（`ftbquests:textures/gui/quest_locked.png`，目标任务的依赖在编辑器里按未完成处理）。链接没有图标或标题时使用被指向任务的图标与标题，**双击**链接节点可跳转。
+- 普通任务与游戏一致：填写了 `dependencies`（有前置依赖）的任务会在右下角显示锁角标，没有前置依赖的任务不显示。
+- 选中跳转链接后，右侧面板既可编辑链接自身（目标任务 ID、标题、图标、坐标、大小、形状），也可点「打开目标任务」切到目标章节直接编辑任务属性。
 
 | 操作      | 方式                               |
 | ------- | -------------------------------- |
@@ -90,7 +92,7 @@ ftb-quests-editor/
 
 ### 资源索引
 
-- 索引来源：`mods/*.jar`、`resourcepacks/*.zip`、`config/paxi/resourcepacks`、`config/openloader/resources`、`kubejs/assets`、`kubejs/data` 以及版本自带的 jar；本地资源始终优先，`src/fallback_assets.js` 仅在本地缺失时为已移除模组的任务物品提供兜底模型与贴图。
+- 索引来源：`mods/*.jar`、`resourcepacks/*.zip`、`config/paxi/resourcepacks`、`config/openloader/resources`、`kubejs/assets`、`kubejs/data` 以及版本自带的 jar；本地资源始终优先，`src/fallback_assets.js` 仅在本地缺失时为已移除模组的任务物品提供兜底模型与贴图，并内置 Forge 的流体桶模型（`forge:item/bucket`、`bucket_drip`）与液体遮罩贴图——Forge 本体资源在 `libraries/` 下，浏览器无法读取整合包父目录。
 - 章节 `images` 按真实贴图渲染：坐标为贴图中心，尺寸按 FTB 规则换算，重叠时按 `order` 从小到大叠放并保留像素硬边。
 - 物品贴图与模型严格按 `namespace:path` 查找，缺命名空间时补 `minecraft:`；仅任务装饰图等迁移遗留引用（如 `rad2:...` 实际在 `rad3` 下）会按路径兜底。
 
@@ -98,6 +100,7 @@ ftb-quests-editor/
 
 - 查找顺序：本地整合包贴图 → 物品模型实际引用的贴图 → 内置兜底资源（已移除模组物品 / 旧版物品 ID 别名，如 `ars_nouveau:mana_bloom_crop -> magebloom_crop`、Dungeons Gear 旧版护甲名）→ 在线原版材质（jsDelivr）→ 字母占位。
 - 平面阶段只对 `item/generated` / `forge:item_layers` 按 `layer0/layer1/...` 叠层，并按原版 / 模组 ItemColor 规则染色；多层贴图包括刷怪蛋、药水、皮革装备、Aether 系植物等。
+- Forge 的 `forge:fluid_container` 模组桶（如 `terramity:prism_solution_bucket`）按两层合成：桶身贴图 + 流体贴图用父模型的液体遮罩（`forge:item/mask/bucket_fluid*`）裁剪，液体形状与液滴和游戏内一致，而不是把流体贴图整张贴上去。
 - NBT 变体（`tag` 或 1.20.5+ `components`）：
   - 药水 / 喷溅 / 滞留 / 药水箭按 `Potion` 效果取色，`CustomPotionColor` 优先，未收录的模组药水使用确定性配色；
   - 皮革装备按 `display.color`，通用刷怪蛋按 `EntityTag.id`；
@@ -133,7 +136,7 @@ ftb-quests-editor/
 - 编辑任务：标题、副标题、图标、坐标、大小、形状、描述、依赖、隐藏依赖线。
 - 任务条件与奖励提供可读预览（图标 + 名称 + 类型）与图形化表单编辑，表单未覆盖的字段可在高级 SNBT 中编辑，能保留未知字段。
 - 支持 `1.0d`、`123L`、`0b` 等数字后缀与 `[I; ...]` typed array。
-- 任务无标题时依次使用副标题、第一个任务目标的标题，与游戏内一致；节点图标优先取任务 `icon`，否则取任务条件的图标。
+- 任务无标题时用第一个任务条件的标题兜底，与游戏内一致：物品条件显示物品名（数量大于 1 时带 `Nx` 前缀），其它条件显示类型名称（如“击杀实体”）；副标题不参与标题兜底。节点图标优先取任务 `icon`，否则取任务条件的图标。
 
 ## 命令行工具
 

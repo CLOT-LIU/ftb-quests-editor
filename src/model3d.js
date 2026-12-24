@@ -230,6 +230,12 @@
     "ars_nouveau:enchanters_sword": { geo: "sword", texKeys: ["item/enchanters_sword"] },
     "ars_nouveau:enchanters_shield": { geo: "shield", texKeys: ["item/enchanters_shield"] },
     "ars_nouveau:spell_bow": { geo: "spellbow", texKeys: ["item/spellbow"] },
+    // 源力中继器系列：物品注册名是 relay*，geo 文件名是 source_*
+    "ars_nouveau:relay": { geo: "source_relay" },
+    "ars_nouveau:relay_collector": { geo: "source_collector" },
+    "ars_nouveau:relay_deposit": { geo: "source_deposit" },
+    "ars_nouveau:relay_splitter": { geo: "source_splitter" },
+    "ars_nouveau:relay_warp": { geo: "source_warp" },
   };
 
   // 按物品的 ItemColors/BlockColors 规则给带 tintindex 的面补上染色（无规则时保持原版白色）。
@@ -316,6 +322,20 @@
     c.globalCompositeOperation = "destination-in";
     c.drawImage(img, 0, 0);
     cache.set(key, cv);
+    return cv;
+  }
+
+  // 用遮罩贴图的 alpha 裁剪图像（Forge 流体桶的液体遮罩）
+  function maskedImage(img, maskImg) {
+    const cv = document.createElement("canvas");
+    cv.width = img.width || 16;
+    cv.height = img.height || 16;
+    const c = cv.getContext("2d");
+    c.imageSmoothingEnabled = false;
+    c.drawImage(img, 0, 0);
+    c.globalCompositeOperation = "destination-in";
+    c.drawImage(maskImg, 0, 0, cv.width, cv.height);
+    c.globalCompositeOperation = "source-over";
     return cv;
   }
 
@@ -1207,6 +1227,21 @@
       const p1 = projectPoint(add(q.corner, q.du), ctxModel);
       const p3 = projectPoint(add(q.corner, q.dv), ctxModel);
       const p2 = q.tri ? null : projectPoint(add(add(q.corner, q.du), q.dv), ctxModel);
+      // 背面剔除：零厚度面（如水面的 up/down 共面）或内外双层几何（from>to 的内盒）
+      // 在游戏里会因背面剔除只显示朝外那一侧，这里与画家路径保持同一判据，
+      // 否则两个共面的面会在 z 缓冲上互相穿插，出现条纹/错贴图。
+      if (!q.tri) {
+        const normal = cross(q.du, q.dv);
+        let n = q.rotation ? rotateAxis(normal, q.rotation.axis || "y", q.rotation.angle || 0) : normal;
+        n = rotateAxis(n, "z", model.rotation[2] || 0);
+        n = rotateAxis(n, "y", model.rotation[1] || 0);
+        n = rotateAxis(n, "x", model.rotation[0] || 0);
+        if (q.outward) {
+          if (n[2] <= 0) continue;
+        } else if (!q.noCull && n[2] >= 0) {
+          continue;
+        }
+      }
       const pts = q.tri ? [p0, p1, p3] : [p0, p1, p2, p3];
       let sumZ = 0;
       for (const p of pts) {
@@ -1843,6 +1878,12 @@
       const texKey = `quark:quark_variant_chests/${variant}/${prefix}${suffix}`;
       return has(texKey) ? { texture: texKey } : null;
     }
+    if (ns === "iron_ender_chests" && /(?:^|_)ender_chest$/.test(name)) {
+      // 贴图在 textures/entity/chest/<材质>.png（64x64，与原版箱体模型布局一致）
+      const mat = name.slice(0, -"_ender_chest".length).replace(/^_+/, "");
+      const texKey = `iron_ender_chests:entity/chest/${mat || "iron"}`;
+      return has(texKey) ? { texture: texKey } : null;
+    }
     if (ns === "aquaculture" && name === "neptunes_bounty") {
       const texKey = "aquaculture:entity/tileentity/neptunes_bounty";
       return has(texKey) ? { texture: texKey } : null;
@@ -2168,6 +2209,10 @@
           if (!spec || !spec.key) continue;
           let img = await loadImage(res, res.resolveKey(spec.key));
           if (!img) continue;
+          if (spec.mask) {
+            const maskImg = await loadImage(res, res.resolveKey(spec.mask));
+            if (maskImg) img = maskedImage(img, maskImg);
+          }
           if (spec.tint) {
             img = tintedImage(img, spec.tint, tintCache);
             tinted = true;

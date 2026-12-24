@@ -176,6 +176,14 @@
       const localOffset = cd.getUint32(p + 42, true);
       const name = decoder.decode(new Uint8Array(cdBuf, p + 46, nameLen));
 
+      // 模组 jar 内置的资源包（packs/<名称>/assets/...）是否启用取决于玩家的资源包设置，
+      // 默认多为关闭；若索引进来会覆盖模组本体资源（例如 ancient_aether 的内置包
+      // 把 aether 的鸟蛋模型换成立体蛋），这里整体跳过。
+      if (/^packs\//i.test(name)) {
+        p += 46 + nameLen + extraLen + commentLen;
+        continue;
+      }
+
       if (name.endsWith(".png") || name.endsWith(".gif")) {
         const match = name.match(/assets\/([^/]+)\/textures\/(.+)\.(png|gif)$/i);
         if (match) {
@@ -405,7 +413,10 @@
           for (const candidate of [`block/${fName}_still`, `block/${fName}`, `item/${fName}_bucket`]) {
             const k = key(fNs, candidate);
             if (index.has(k)) {
-              result.textures = { ...result.textures, fluid: k, layer0: result.textures.layer0 || k };
+              // 流体贴图单独记录：textures.fluid 槽留给父模型提供的液体遮罩
+              // （forge:item/mask/bucket_fluid*），避免把流体图当遮罩用。
+              result.fluidTexture = resolveKey(k);
+              if (!result.textures.fluid) result.textures.fluid = k;
               break;
             }
           }
@@ -658,6 +669,10 @@
     "aether:aether_grass_block": [1, 11401668],
     "aether:white_flower": [1, 11401668],
     "aether:purple_flower": [1, 11401668],
+    // 鸟蛋：蛋壳层（layer0）按种类染色，斑点层（layer1）不染，颜色取自 MoaEggItem 构造参数
+    "aether:blue_moa_egg": [0, 7829503],     // 0x7777FF
+    "aether:white_moa_egg": [0, 16777215],   // 0xFFFFFF
+    "aether:black_moa_egg": [0, 2236962],    // 0x222222
     "aether_redux:blighted_aether_grass_block": [1, 12496613],
     "aether_redux:short_aether_grass": [0, 11401668],
     "aether_redux:splitfern": [0, 11401668],
@@ -946,6 +961,26 @@
     for (const candidate of candidates) {
       const data = await modelData(candidate.ns, candidate.path);
       if (!data.found) continue;
+      // Forge 流体容器（桶）：桶身（base）+ 流体贴图按液体遮罩裁剪，两层合成；
+      // 只画流体贴图会变成"一坨液体"，缺了桶身与遮罩形状
+      if (data.loader === "forge:fluid_container") {
+        const tex = data.textures || {};
+        const baseKey = textureKeyOf(tex.base || "item/bucket", tex);
+        const fluidKey = data.fluidTexture || "";
+        let maskKey = textureKeyOf(tex.fluid || "", tex);
+        if (maskKey === fluidKey) maskKey = "";
+        if (!maskKey) {
+          // 父模型（forge:item/bucket*）没被索引时按 Forge 约定推断遮罩
+          const parentName = String(data.builtin || "");
+          maskKey = resolveKey(key("forge", parentName.includes("drip") ? "item/mask/bucket_fluid_drip" : "item/mask/bucket_fluid"));
+        }
+        const fluidSpecs = [];
+        if (baseKey && index.has(baseKey)) fluidSpecs.push({ key: baseKey, tint: null });
+        if (fluidKey && index.has(fluidKey)) {
+          fluidSpecs.push({ key: fluidKey, mask: maskKey && index.has(maskKey) ? maskKey : "", tint: null });
+        }
+        if (fluidSpecs.length) return fluidSpecs;
+      }
       const textures = data.textures || {};
       const keys = Object.keys(textures)
         .filter((k) => /^layer\d+$/i.test(k))
