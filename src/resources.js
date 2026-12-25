@@ -142,7 +142,9 @@
   }
 
   // ------------------------------------------------------------------ zip 读取
-  async function indexZip(zipFile) {
+  // depth 用于嵌套 jar（部分模组把真正的资源打进 META-INF/<x>.jar 再套一层，
+  // 如 touhou_little_maid_spell 的 all.jar）：读取内层 jar 后递归索引。
+  async function indexZip(zipFile, depth = 0) {
     const size = zipFile.size;
     if (!size) return 0;
     const tailLen = Math.min(size, 66000);
@@ -164,6 +166,7 @@
     const cd = new DataView(cdBuf);
     const decoder = new TextDecoder("utf-8");
     let added = 0;
+    let nestedJars = 0;
     let p = 0;
 
     for (let i = 0; i < entryCount && p + 46 <= cdBuf.byteLength; i++) {
@@ -200,6 +203,15 @@
       } else if (name.endsWith(".obj")) {
         const match = name.match(/^assets\/([^/]+)\/(models\/.+)\.obj$/i);
         if (match) objs.set(key(match[1], match[2]), { kind: "zip", zipFile, method, compSize, localOffset, mime: "text/plain" });
+      } else if (/\.jar$/i.test(name) && depth < 2 && nestedJars < 8
+        && (/^META-INF\/.+\.jar$/i.test(name) || /^[^/]+\.jar$/i.test(name))) {
+        // 一体化 / 模块化 jar（如 touhou_little_maid_spell 的 all.jar）把真正带资源的 jar
+        // 打包在 META-INF 下：读出内层 jar 按同一套 zip 流程递归索引，避免整模组图标缺失。
+        const blob = await readZipEntry({ zipFile, method, compSize, localOffset, mime: "application/java-archive" });
+        nestedJars++;
+        if (blob) {
+          added += await indexZip({ size: blob.size, slice: (a, b) => blob.slice(a, b) }, depth + 1);
+        }
       } else if (name.endsWith(".json")) {
         const langMatch = name.match(/assets\/([^/]+)\/lang\/([a-z]{2}(?:_[a-z]{2,})?)\.json$/i);
         if (langMatch) {
@@ -389,15 +401,26 @@
 
       // Forge 分视角模型：GUI 图标取 perspectives.gui（缺省退回 base），
       // 否则只沿 parent 链拿不到手持物品的几何与贴图，会退化成首字母占位。
+      // gui 自身也可以带 textures（如 lethality 的武器把 GUI 专用贴图写在 perspectives.gui 里），
+      // 因此跟随 parent 之后还要把 gui 的贴图合并进来。
       if (json.loader === "forge:separate_transforms") {
-        const guiRef = json.perspectives && json.perspectives.gui && json.perspectives.gui.parent;
-        const sub = (await follow(guiRef)) || (await follow(json.base && json.base.parent));
-        if (sub) {
+        const gui = json.perspectives && typeof json.perspectives.gui === "object" ? json.perspectives.gui : null;
+        const guiRef = gui && typeof gui.parent === "string" ? gui.parent : "";
+        const guiTextures = gui && gui.textures && typeof gui.textures === "object" ? gui.textures : {};
+        const sub = (guiRef ? await follow(guiRef) : null) || (await follow(json.base && json.base.parent));
+        if (sub || Object.keys(guiTextures).length) {
           return {
-            ...sub,
-            textures: { ...result.textures, ...sub.textures },
-            display: { ...result.display, ...sub.display },
+            ...(sub || {}),
+            found: true,
+            // 跟不到父模型时（item/generated、item/handheld 等内置模型没有 json），
+            // gui.parent 本身就是该视角使用的内置父模型
+            builtin: (sub && sub.builtin) || guiRef || result.builtin,
+            textures: { ...result.textures, ...((sub && sub.textures) || {}), ...guiTextures },
+            elements: sub ? sub.elements : undefined,
+            display: { ...result.display, ...((sub && sub.display) || {}) },
+            textureSize: (sub && sub.textureSize) || result.textureSize,
             loader: "",
+            layers: [...result.layers, ...((sub && sub.layers) || [])],
           };
         }
       }
@@ -843,6 +866,11 @@
       // Ars Nouveau 药水混合器：ParticleColor(200, 0, 200)
       case "ars_nouveau:potion_melder":
         return idx === 0 ? [200, 0, 200] : null;
+      // 暮色森林微缩景观（传送门 / 巫妖塔 / 娜迦庭院）：草方块与草边（tintindex 0）用原版草色
+      case "twilightforest:twilight_portal_miniature_structure":
+      case "twilightforest:lich_tower_miniature_structure":
+      case "twilightforest:naga_courtyard_miniature_structure":
+        return idx === 0 ? [145, 189, 89] : null; // #91BD59 原版草方块默认色
       // Paraglider 默认伞布色 / 德库叶
       case "paraglider:paraglider":
         return idx === 0 ? [166, 89, 85] : null; // #A65955
@@ -927,12 +955,38 @@
   }
 
   // 部分模组通过自定义 ItemOverrides / 模型包装器按 NBT 切换物品模型。
-  // 目前还原 Apotheosis 宝石：GemModel 用 NBT "gem" 的路径取 apotheosis:item/gems/<path>。
+  // - Apotheosis 宝石：GemModel 用 NBT "gem" 的路径取 apotheosis:item/gems/<path>。
+  // - kitchenkarrot 鸡尾酒：CocktailBakedModel 用 NBT "cocktail"（如 kitchenkarrot:cocktails/red_lizard）
+  //   取 kitchenkarrot:cocktail/<path> 模型（无 NBT 或找不到时回退 cocktail/unknown）。
   function itemModelOverride(itemId, nbt = null) {
-    if (!itemId || !nbt || typeof nbt !== "object") return null;
+    if (!itemId) return null;
     const colon = itemId.indexOf(":");
     const ns = (colon >= 0 ? itemId.slice(0, colon) : "minecraft").toLowerCase();
     const name = colon >= 0 ? itemId.slice(colon + 1) : itemId;
+    if (ns === "kitchenkarrot" && name === "cocktail") {
+      const tag = nbt && typeof nbt === "object" ? nbt : null;
+      const rawVal = tag ? (tag.cocktail ?? tag.Cocktail) : null;
+      const raw = typeof rawVal === "string" ? rawVal.trim().toLowerCase() : "";
+      let path = "cocktail/unknown";
+      if (raw) {
+        const c = raw.indexOf(":");
+        const rel = (c >= 0 ? raw.slice(c + 1) : raw).replace(/^\/+/, "");
+        if (rel && models.has(key("kitchenkarrot", `cocktail/${rel}`))) path = `cocktail/${rel}`;
+      }
+      if (models.has(key("kitchenkarrot", path))) return { ns: "kitchenkarrot", path };
+      return null;
+    }
+    // ydtwo 魂光灯：物品模型是 builtin/entity，ISTER 在 GUI 下改用平面模型
+    // item/wraithlight_lantern_<empty|full>_flat，按 NBT Souls 是否大于 0 切换
+    if (ns === "ydtwo" && name === "wraithlight_lantern") {
+      const tag = nbt && typeof nbt === "object" ? nbt : null;
+      const rawSouls = tag ? (tag.Souls ?? (tag.tag && tag.tag.Souls)) : 0;
+      const variant = (Number(rawSouls) || 0) > 0 ? "full" : "empty";
+      const path = `item/wraithlight_lantern_${variant}_flat`;
+      if (models.has(key("ydtwo", path))) return { ns: "ydtwo", path };
+      return null;
+    }
+    if (!nbt || typeof nbt !== "object") return null;
     if (ns === "apotheosis" && name === "gem") {
       const gemRaw = typeof nbt.gem === "string" ? nbt.gem.trim().toLowerCase() : "";
       if (!gemRaw) return null;
@@ -1460,35 +1514,43 @@
     displayCache.clear();
     stats.textures = 0; stats.jars = 0; stats.zips = 0; stats.files = 0; stats.packs = 0; stats.skipped = 0;
 
+    // 总进度：jar 索引占 0..82%，资源包占 82..94%，kubejs 等其余步骤占 94..100%
+    const report = (percent, label, extra) => {
+      if (typeof onProgress !== "function") return;
+      onProgress({ percent: Math.max(0, Math.min(100, percent)), label, ...(extra || {}) });
+    };
+
     // 0. 版本目录根下的 client.jar：提供 minecraft 原版方块/物品的纹理与模型
     //    （crafting_table 等原版方块没有 item/xxx 单贴图，必须靠模型 json 解析实际纹理）
     const rootJars = [];
     for await (const [name, child] of rootHandle.entries()) {
       if (child.kind === "file" && name.toLowerCase().endsWith(".jar")) rootJars.push(child);
     }
-    await mapLimit(rootJars, 8, async (handle) => {
+
+    // 1. mods 里的 jar
+    const modsDir = await dirOrNull(rootHandle, "mods");
+    const modJars = [];
+    if (modsDir) {
+      for await (const [name, child] of modsDir.entries()) {
+        if (child.kind === "file" && name.toLowerCase().endsWith(".jar")) modJars.push(child);
+      }
+    }
+
+    // 先收集再索引，便于按 jar 总数给出连续进度
+    const jarTotal = rootJars.length + modJars.length;
+    let jarDone = 0;
+    const jarWorker = async (handle) => {
       try {
         const file = await handle.getFile();
         const added = await indexZip(file);
         if (added) stats.jars++;
       } catch (error) { stats.skipped++; }
-    }, onProgress);
-
-    // 1. mods 里的 jar
-    const modsDir = await dirOrNull(rootHandle, "mods");
-    if (modsDir) {
-      const jars = [];
-      for await (const [name, child] of modsDir.entries()) {
-        if (child.kind === "file" && name.toLowerCase().endsWith(".jar")) jars.push(child);
-      }
-      await mapLimit(jars, 8, async (handle) => {
-        try {
-          const file = await handle.getFile();
-          const added = await indexZip(file);
-          if (added) stats.jars++;
-        } catch (error) { stats.skipped++; }
-      }, onProgress);
-    }
+      jarDone++;
+      report(jarTotal ? (jarDone / jarTotal) * 82 : 82, `正在索引模组 jar（${jarDone}/${jarTotal}）…`, { done: jarDone, total: jarTotal });
+    };
+    report(0, `正在索引模组 jar（0/${jarTotal}）…`, { done: 0, total: jarTotal });
+    await mapLimit(rootJars, 8, jarWorker);
+    await mapLimit(modJars, 8, jarWorker);
 
     // 资源包可能通过 OptiFine CEM（optifine/cem/head_dragon.jem 等）重排实体贴图布局，
     // 例如 boss-refreshed 把 dragon.png 改成 1024x1024 的新布局；内置实体模型（龙首）
@@ -1516,10 +1578,16 @@
     if (packCandidates.length) {
       const order = await readEnabledPackOrder(rootHandle);
       const ordered = sortPacksByOrder(packCandidates, order);
-      if (ordered.length) await applyPacks(ordered, onProgress);
+      if (ordered.length) {
+        report(82, `正在索引资源包（0/${ordered.length}）…`, { done: 0, total: ordered.length });
+        await applyPacks(ordered, (p) => {
+          report(82 + (p.done / p.total) * 12, `正在索引资源包（${p.done}/${p.total}）…`, p);
+        });
+      }
     }
 
     // 4. kubejs/assets（优先级最高，最后写入），以及 kubejs/data 的物品标签与 server_scripts 的标签事件
+    report(94, "正在索引 kubejs 资源与物品标签…");
     const kubejs = await dirOrNull(rootHandle, "kubejs");
     const assetsDir = kubejs ? await dirOrNull(kubejs, "assets") : null;
     if (assetsDir) await scanAssetDir(assetsDir);
@@ -1545,6 +1613,7 @@
     const questsHandle = ftbquests ? await dirOrNull(ftbquests, "quests") : null;
 
     stats.textures = index.size;
+    report(100, "纹理索引完成");
     return { questsHandle, stats: { ...stats } };
   }
 
@@ -1582,6 +1651,32 @@
     })();
     urlCache.set(k, task);
     return task;
+  }
+
+  // 远程贴图（玩家皮肤等）：按 URL 拉取并缓存为 blob URL，返回可交给 displayUrl/loadImage 的 key。
+  // 拉取失败（离线或不允许跨域）时对应 URL 解析为 null，调用方自行回退默认贴图。
+  const remoteTexKeys = new Map();
+  let remoteTexSeq = 0;
+  function remoteTextureKey(url) {
+    if (!url) return null;
+    const u = String(url).trim().replace(/^http:\/\//i, "https://");
+    if (!/^https:\/\//i.test(u)) return null;
+    if (remoteTexKeys.has(u)) return remoteTexKeys.get(u);
+    const k = `remote:texture:${++remoteTexSeq}`;
+    remoteTexKeys.set(u, k);
+    const task = (async () => {
+      try {
+        const r = await fetch(u, { mode: "cors" });
+        if (!r || !r.ok) return null;
+        const blob = await r.blob();
+        if (!blob || !blob.size) return null;
+        return URL.createObjectURL(blob);
+      } catch (error) {
+        return null;
+      }
+    })();
+    urlCache.set(k, task);
+    return k;
   }
 
   // 读取纹理的 .mcmeta（带缓存），用于判断是否为动画/竖排精灵图
@@ -1894,16 +1989,53 @@
 
   // 汇总 jar / kubejs 数据包里的 data/<ns>/tags/items 以及 kubejs server_scripts 的增删，
   // 返回 { "ns:tag": [物品id, ...] }，嵌套的 #标签 引用会递归展开。
-  async function readItemTags() {
+  async function readItemTags(onProgress) {
     if (tagTablePromise) return tagTablePromise;
     tagTablePromise = (async () => {
+      // 并发读取全部标签文件（合并仍按 itemTags 原顺序，保持 replace 语义）
+      const jobs = [];
+      for (const [tag, entries] of itemTags) {
+        for (const entry of entries) jobs.push({ tag, entry });
+      }
+      const scriptJobs = [...tagScriptFiles];
+      const total = jobs.length + scriptJobs.length;
+      let done = 0;
+      const tick = () => {
+        done++;
+        if (typeof onProgress === "function") onProgress({ done, total, label: `正在读取物品标签（${done}/${total}）…` });
+      };
+      if (typeof onProgress === "function") onProgress({ done: 0, total, label: `正在读取物品标签（0/${total}）…` });
+      // 限制并发（一次 64 个）逐个读取并上报进度，避免几千个 zip 条目同时解压
+      const texts = new Array(jobs.length).fill(null);
+      let readCursor = 0;
+      const readers = new Array(Math.min(64, jobs.length)).fill(0).map(async () => {
+        while (readCursor < jobs.length) {
+          const i = readCursor++;
+          try { texts[i] = await readText(jobs[i].entry); } catch (error) { texts[i] = null; }
+          tick();
+        }
+      });
+      await Promise.all(readers);
+      const scriptTexts = new Array(scriptJobs.length).fill(null);
+      let scriptCursor = 0;
+      const scriptReaders = new Array(Math.min(16, scriptJobs.length)).fill(0).map(async () => {
+        while (scriptCursor < scriptJobs.length) {
+          const i = scriptCursor++;
+          try { scriptTexts[i] = await readText(scriptJobs[i]); } catch (error) { scriptTexts[i] = null; }
+          tick();
+        }
+      });
+      await Promise.all(scriptReaders);
       const defs = new Map();
+      let cursor = 0;
       for (const [tag, entries] of itemTags) {
         const list = [];
-        for (const entry of entries) {
+        for (let i = 0; i < entries.length; i++) {
+          const text = texts[cursor++];
+          if (text == null) continue;
           let json;
           try {
-            json = JSON.parse(await readText(entry));
+            json = JSON.parse(text);
           } catch (error) {
             continue;
           }
@@ -1922,13 +2054,9 @@
         }
         if (list.length) defs.set(tag, list);
       }
-      for (const entry of tagScriptFiles) {
-        let text = "";
-        try {
-          text = await readText(entry);
-        } catch (error) {
-          continue;
-        }
+      for (let i = 0; i < scriptJobs.length; i++) {
+        const text = scriptTexts[i];
+        if (text == null) continue;
         applyTagScript(text, defs);
       }
       const expanded = new Map();
@@ -1965,7 +2093,7 @@
   // ------------------------------------------------------------------ 语言文件
   // 合并所有已索引的 assets/<ns>/lang/<locale>.json（模组 jar + 资源包 + kubejs），
   // 供物品中文名查询；缺中文的模组可再用 en_us 兜底。
-  async function readLangTable(locale) {
+  async function readLangTable(locale, onProgress) {
     const out = {};
     const loc = String(locale || "zh_cn").toLowerCase();
     const tasks = [];
@@ -1973,12 +2101,18 @@
       if (!k.endsWith(`:${loc}`)) continue;
       for (const entry of entries) tasks.push(entry);
     }
+    const total = tasks.length;
+    let done = 0;
+    if (typeof onProgress === "function") onProgress({ done: 0, total, label: `正在加载模组语言文件（${loc}，0/${total}）…` });
     // 并发读取但按索引顺序合并，保证"后加载的资源包覆盖前面的模组"
     const results = await Promise.all(tasks.map(async (entry) => {
       try {
         return JSON.parse(await readText(entry));
       } catch (error) {
         return null;
+      } finally {
+        done++;
+        if (typeof onProgress === "function") onProgress({ done, total, label: `正在加载模组语言文件（${loc}，${done}/${total}）…` });
       }
     }));
     for (const json of results) {
@@ -2064,5 +2198,5 @@
     return key ? (advancementIconCache.get(key) || null) : null;
   }
 
-  root.MCResources = { index, stats, key, parseRef, has, resolveKey, resolveLegacyKey, itemExists, listItemIds, scanRoot, indexZip, blobUrl, itemTexture, itemAlias, itemModelOverride, itemLayers, itemLayerSpecs, itemTint, potionColor, noteUntinted, resolveTextureName, kubejsItemTextures, missingTextures, untintedItems, modelWarnings, modelData, geoData, readObj, textureMeta, displayUrl, readLangTable, readItemTags, preloadAdvancementIcons, advancementIcon };
+  root.MCResources = { index, stats, key, parseRef, has, resolveKey, resolveLegacyKey, itemExists, listItemIds, scanRoot, indexZip, blobUrl, itemTexture, itemAlias, itemModelOverride, itemLayers, itemLayerSpecs, itemTint, potionColor, noteUntinted, resolveTextureName, kubejsItemTextures, missingTextures, untintedItems, modelWarnings, modelData, geoData, readObj, textureMeta, displayUrl, remoteTextureKey, readLangTable, readItemTags, preloadAdvancementIcons, advancementIcon };
 })(typeof window !== "undefined" ? window : globalThis);

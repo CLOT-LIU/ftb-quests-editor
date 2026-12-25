@@ -76,7 +76,7 @@
       "chapterTitle", "chapterSub", "fitBtn", "zoomOutBtn", "zoomLabel", "zoomInBtn",
       "toggleTitlesBtn", "toggleGridBtn", "toggleRulerBtn", "addQuestBtn", "duplicateQuestBtn", "deleteQuestBtn",
       "viewport", "gridLayer", "rulerLayer", "world", "imagesLayer", "links", "shapes", "nodesLayer",
-      "ghostLayer", "labelsLayer", "emptyHint", "status", "cursorInfo", "inspectorContent", "inspectorTarget", "tooltip"
+      "ghostLayer", "labelsLayer", "emptyHint", "status", "progress", "progressFill", "progressPct", "cursorInfo", "inspectorContent", "inspectorTarget", "tooltip"
     ].forEach((id) => { el[id] = document.getElementById(id); });
 
     injectSvgDefs();
@@ -222,15 +222,22 @@
 
   // 模组 jar / 资源包 / kubejs 里的 assets/<ns>/lang/zh_cn.json，
   // 没有中文的模组用 en_us 兜底，避免把 id 硬转成 "Prism Solution Bucket" 这类伪英文名
-  async function loadModLanguages() {
+  async function loadModLanguages(onProgress) {
     const res = window.MCResources;
     if (!res || typeof res.readLangTable !== "function") return;
+    const report = (percent, label) => { if (typeof onProgress === "function") onProgress({ percent, label }); };
     try {
-      const zh = await res.readLangTable("zh_cn");
+      report(80, "正在加载模组语言文件（zh_cn）…");
+      const zh = await res.readLangTable("zh_cn", (p) => {
+        if (p && p.total) report(80 + (p.done / p.total) * 4, p.label);
+      });
       if (zh && Object.keys(zh).length) {
         langTable = { ...(langTable || {}), ...zh };
       }
-      const en = await res.readLangTable("en_us");
+      report(84, "正在加载模组语言文件（en_us）…");
+      const en = await res.readLangTable("en_us", (p) => {
+        if (p && p.total) report(84 + (p.done / p.total) * 4, p.label);
+      });
       if (en && Object.keys(en).length) {
         // 中文已有同名 key 时不覆盖
         const merged = { ...en, ...(langTable || {}) };
@@ -241,14 +248,16 @@
   }
 
   // 物品标签表供 Item Filters 的 Tag Filter（如 itemfilters:tag -> rad3:coin_quest）展开成匹配物品
-  async function loadItemTags() {
+  async function loadItemTags(onProgress) {
     const res = window.MCResources;
     if (!res || typeof res.readItemTags !== "function") {
       itemTagTable = null;
       return;
     }
     try {
-      const table = await res.readItemTags();
+      const table = await res.readItemTags((p) => {
+        if (typeof onProgress === "function" && p && p.total) onProgress({ percent: 88 + (p.done / p.total) * 8, label: p.label });
+      });
       itemTagTable = table && typeof table === "object" ? table : null;
       refreshLocalizedText();
     } catch (error) {
@@ -309,8 +318,10 @@
       if (quests !== handle) {
         setStatus("检测到整合包根目录，正在索引纹理…");
         try {
-          await window.MCResources.scanRoot(handle, (progress) => {
-            setStatus(`正在索引纹理 ${progress.done}/${progress.total} …`);
+          // 纹理索引占 0..90%，随后读取任务书文件推进到 100%
+          await window.MCResources.scanRoot(handle, (p) => {
+            const label = p && p.label === "纹理索引完成" ? "正在读取任务书文件…" : (p && p.label);
+            setProgress({ percent: (Number(p && p.percent) || 0) * 0.9, label });
           });
           failedIcons.clear();
           window.MCModel3D?.reset();
@@ -320,7 +331,9 @@
       state.rootHandle = quests;
       state.packHandle = quests === handle ? null : handle;
       const files = [];
-      await walkHandle(quests, "", files);
+      if (quests !== handle) setProgress({ percent: 90, label: "正在读取任务书文件…" });
+      await walkHandle(quests, "", files, (n) => setProgress({ percent: 90 + Math.min(9, n / 10), label: `正在读取任务书文件（${n} 个）…` }));
+      clearProgress();
       await loadFiles(files);
       setStatus(`已载入 ${files.length} 个 SNBT 文件`);
     } catch (error) {
@@ -356,10 +369,13 @@
 
     let result;
     try {
-      result = await window.MCResources.scanRoot(handle, (progress) => {
-        setStatus(`正在索引纹理 ${progress.done}/${progress.total} …`);
+      // 纹理索引占总进度 0..80%，后续的语言、物品标签、任务书载入继续推进到 100%
+      result = await window.MCResources.scanRoot(handle, (p) => {
+        const label = p && p.label === "纹理索引完成" ? "正在加载模组语言文件…" : (p && p.label);
+        setProgress({ percent: (Number(p && p.percent) || 0) * 0.8, label });
       });
     } catch (error) {
+      clearProgress();
       setStatus(`索引纹理失败：${error.message}`, true);
       return;
     } finally {
@@ -381,13 +397,15 @@
     window.MCModel3D?.reset();
 
     // 合并模组自带的语言文件：原版表来自 CDN，模组物品名只能从各自 jar 里取
-    await loadModLanguages();
-    await loadItemTags();
+    await loadModLanguages(setProgress);
+    await loadItemTags(setProgress);
 
     if (questsHandle) {
       state.rootHandle = questsHandle;
       const files = [];
-      await walkHandle(questsHandle, "", files);
+      setProgress({ percent: 96, label: "正在读取任务书文件…" });
+      await walkHandle(questsHandle, "", files, (n) => setProgress({ percent: 96, label: `正在读取任务书文件（${n} 个）…` }));
+      setProgress({ percent: 98, label: "正在解析任务书…" });
       await loadFiles(files);
     }
 
@@ -395,6 +413,7 @@
       ? `已索引 ${stats.textures} 张纹理（${stats.jars} 个 jar、${stats.zips} 个资源包、${stats.packs} 个 paxi 资源包、${stats.files} 个文件夹纹理）`
       : "没有索引到任何纹理：请确认选择的是 versions 下的整合包根目录（里面有 mods 和 config 文件夹）";
 
+    clearProgress();
     if (questsHandle) {
       setStatus(summary, !stats.textures);
     } else {
@@ -403,14 +422,15 @@
     renderCanvas();
   }
 
-  async function walkHandle(handle, prefix, out) {
+  async function walkHandle(handle, prefix, out, onProgress) {
     for await (const [name, child] of handle.entries()) {
       const path = prefix ? `${prefix}/${name}` : name;
       if (child.kind === "directory") {
-        await walkHandle(child, path, out);
+        await walkHandle(child, path, out, onProgress);
       } else if (name.toLowerCase().endsWith(".snbt")) {
         const file = await child.getFile();
         out.push({ path, text: await file.text(), handle: child });
+        if (typeof onProgress === "function") onProgress(out.length, path);
       }
     }
   }
@@ -510,22 +530,27 @@
     try {
       if (full && state.packHandle) {
         setStatus("正在重新索引整合包纹理…");
-        const result = await window.MCResources.scanRoot(state.packHandle, (progress) => {
-          setStatus(`正在索引纹理 ${progress.done}/${progress.total} …`);
+        // 纹理索引占 0..80%，语言 / 物品标签 / 任务书载入继续推进到 100%
+        const result = await window.MCResources.scanRoot(state.packHandle, (p) => {
+          const label = p && p.label === "纹理索引完成" ? "正在加载模组语言文件…" : (p && p.label);
+          setProgress({ percent: (Number(p && p.percent) || 0) * 0.8, label });
         });
         failedIcons.clear();
         window.MCModel3D?.reset();
         if (result.questsHandle) state.rootHandle = result.questsHandle;
-        await loadModLanguages();
-        await loadItemTags();
+        await loadModLanguages(setProgress);
+        await loadItemTags(setProgress);
       } else if (!itemTagTable) {
         await loadItemTags();
       }
       const files = [];
-      await walkHandle(state.rootHandle, "", files);
+      if (full) setProgress({ percent: 96, label: "正在读取任务书文件…" });
+      await walkHandle(state.rootHandle, "", files, full ? (n) => setProgress({ percent: 96, label: `正在读取任务书文件（${n} 个）…` }) : null);
       await loadFiles(files, options);
+      clearProgress();
       setStatus(full ? `已重新索引并刷新 ${files.length} 个文件` : `已刷新 ${files.length} 个文件`);
     } catch (error) {
+      clearProgress();
       setStatus(`刷新失败：${error.message}`, true);
     } finally {
       el.refreshBtn.disabled = false;
@@ -3294,7 +3319,7 @@
       body.appendChild(sec);
     };
     addSection("最终降级为字母占位", [...missingIcons], "无");
-    addSection("平面贴图未找到（可能已由 3D 接管）", [...failedIcons], "无");
+    addSection("平面贴图未找到（可能已由 3D 接管）", [...new Set([...failedIcons].map((k) => String(k).split("\u0001")[0]))], "无");
     addSection("缺失纹理", res ? [...res.missingTextures] : [], "无");
     addSection("贴图多义 / 未知药水色", res ? [...res.modelWarnings] : [], "无");
     addSection("未命中染色规则", res ? [...res.untintedItems] : [], "无");
@@ -3886,7 +3911,9 @@
   }
 
   function fillPlaneIcon(box, raw, px, nbt = null) {
-    if (!raw || failedIcons.has(raw)) {
+    // 失败记录按 id + NBT 区分：同一物品的不同 NBT 变体（如 kitchenkarrot:cocktail 的各种酒）互不影响
+    const failKey = nbt ? `${raw}\u0001${JSON.stringify(nbt)}` : raw;
+    if (!raw || failedIcons.has(failKey)) {
       box.appendChild(fallbackIcon(raw, px));
       return;
     }
@@ -3918,7 +3945,7 @@
     let triedModel = false;
 
     const giveUp = () => {
-      failedIcons.add(raw);
+      failedIcons.add(failKey);
       img.remove();
       // 3D 图标已先渲染完成时，不能再用首字母占位叠上去（否则会同时显示模型和 "DR" 之类字样）
       if (box.dataset.icon3d === "1") return;
@@ -4155,8 +4182,12 @@
     const entries = [];
     const seen = new Set();
     const push = (entry) => {
-      if (!entry || !entry.id || seen.has(entry.id)) return;
-      seen.add(entry.id);
+      if (!entry || !entry.id) return;
+      // 去重键包含 NBT：同一物品的不同 NBT 变体（如各种鸡尾酒）是不同图标，不能合并
+      const nbtKey = entry.nbt ? JSON.stringify(entry.nbt) : "";
+      const key = `${entry.id}\u0001${nbtKey}`;
+      if (seen.has(key)) return;
+      seen.add(key);
       entries.push(entry);
     };
     for (const task of quest.tasks || []) {
@@ -4481,6 +4512,59 @@
   function setStatus(message, error) {
     el.status.textContent = message;
     el.status.classList.toggle("error", Boolean(error));
+  }
+
+  // 索引进度：状态栏文本 + 进度条（按 50ms 节流，避免每个 jar 都刷新 DOM）
+  let progressPaintAt = 0;
+  let progressPending = null;
+  let progressTimer = 0;
+  function paintProgress(progress) {
+    const pct = Math.max(0, Math.min(100, Number(progress && progress.percent) || 0));
+    if (el.progress) {
+      el.progress.classList.remove("hidden");
+      el.progress.setAttribute("aria-valuenow", String(Math.round(pct)));
+    }
+    if (el.progressFill) el.progressFill.style.width = pct.toFixed(1) + "%";
+    if (el.progressPct) {
+      el.progressPct.classList.remove("hidden");
+      el.progressPct.textContent = Math.round(pct) + "%";
+    }
+    const label = (progress && progress.label) || `正在索引纹理 ${progress ? progress.done : 0}/${progress ? progress.total : 0} …`;
+    setStatus(label);
+  }
+  function setProgress(progress) {
+    progressPending = progress;
+    const now = Date.now();
+    if (now - progressPaintAt >= 50) {
+      progressPaintAt = now;
+      progressPending = null;
+      paintProgress(progress);
+      return;
+    }
+    if (!progressTimer) {
+      progressTimer = setTimeout(() => {
+        progressTimer = 0;
+        progressPaintAt = Date.now();
+        if (progressPending) {
+          const p = progressPending;
+          progressPending = null;
+          paintProgress(p);
+        }
+      }, 50);
+    }
+  }
+  function clearProgress() {
+    if (progressTimer) { clearTimeout(progressTimer); progressTimer = 0; }
+    progressPending = null;
+    if (el.progress) {
+      el.progress.classList.add("hidden");
+      el.progress.setAttribute("aria-valuenow", "0");
+    }
+    if (el.progressFill) el.progressFill.style.width = "0%";
+    if (el.progressPct) {
+      el.progressPct.classList.add("hidden");
+      el.progressPct.textContent = "";
+    }
   }
 
   /* ================= 内置示例任务书 ================= */

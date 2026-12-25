@@ -236,6 +236,9 @@
     "ars_nouveau:relay_deposit": { geo: "source_deposit" },
     "ars_nouveau:relay_splitter": { geo: "source_splitter" },
     "ars_nouveau:relay_warp": { geo: "source_warp" },
+    // 法术炮塔：物品注册名是 timer_spell_turret / rotating_spell_turret，geo 文件名是 spell_turret_timer / spell_turret
+    "ars_nouveau:timer_spell_turret": { geo: "spell_turret_timer" },
+    "ars_nouveau:rotating_spell_turret": { geo: "spell_turret" },
   };
 
   // 按物品的 ItemColors/BlockColors 规则给带 tintindex 的面补上染色（无规则时保持原版白色）。
@@ -355,6 +358,8 @@
 
   // Java 模型的面 UV 默认以 16×16 为整张贴图（无论贴图实际分辨率或 texture_size），
   // 只有同时满足“带 texture_size 且 UV 超出 16、但最大 UV 不超过 texture_size”时才按像素坐标模型处理。
+  // 负值不算超出：16 空间允许负 UV（如 netherexp:treacherous_candle 的烛芯 up 面 uv 到 -2），
+  // 把它当成像素坐标模型会让 UV 被多除一次、采样到错误区域。
   function computeUvBase(model) {
     const ts = Array.isArray(model.textureSize) ? model.textureSize : null;
     if (!ts || (ts[0] <= 16 && ts[1] <= 16)) return [16, 16];
@@ -366,7 +371,7 @@
         for (const v of face.uv) {
           const n = Number(v);
           if (!Number.isFinite(n)) continue;
-          if (n > 16 || n < 0) over = true;
+          if (n > 16) over = true;
           if (n > maxUv) maxUv = n;
         }
       }
@@ -945,9 +950,9 @@
   const SKULL_MODELS = {
     skeleton_skull: { texture: "minecraft:entity/skeleton/skeleton", height: 32 },
     wither_skeleton_skull: { texture: "minecraft:entity/skeleton/wither_skeleton", height: 32 },
-    zombie_head: { texture: "minecraft:entity/zombie/zombie", height: 64 },
+    zombie_head: { texture: "minecraft:entity/zombie/zombie", height: 64, hat: true },
     creeper_head: { texture: "minecraft:entity/creeper/creeper", height: 32 },
-    player_head: { texture: "minecraft:entity/player/wide/steve", height: 64 },
+    player_head: { texture: "minecraft:entity/player/wide/steve", height: 64, hat: true },
     dragon_head: { texture: "minecraft:entity/enderdragon/dragon", vanillaTexture: "minecraft:entity/enderdragon/dragon__vanilla", height: 256, dragon: true },
   };
 
@@ -966,6 +971,27 @@
         north: { texture: "#skull", uv: uv(24, 8, 32, 16) },
         west: { texture: "#skull", uv: uv(16, 8, 24, 16) },
         south: { texture: "#skull", uv: uv(8, 8, 16, 16) },
+      },
+    };
+  }
+
+  // 人形头第二层（SkullModel.createHumanoidHeadLayer 的 hat 子层）：
+  // texOffs(32,0)、同 head 的 8x8x8 盒、CubeDeformation(0.25) 向外膨胀 0.25
+  function buildSkullHatElement(def) {
+    const vScale = 16 / def.height;
+    const uScale = 16 / 64;
+    const uv = (x1, y1, x2, y2) => [x1 * uScale, y1 * vScale, x2 * uScale, y2 * vScale];
+    const g = 0.25;
+    return {
+      from: [4 - g, 0 - g, 4 - g],
+      to: [12 + g, 8 + g, 12 + g],
+      faces: {
+        up: { texture: "#skull", uv: uv(40, 0, 48, 8) },
+        down: { texture: "#skull", uv: uv(48, 0, 56, 8) },
+        east: { texture: "#skull", uv: uv(32, 8, 40, 16) },
+        north: { texture: "#skull", uv: uv(56, 8, 64, 16) },
+        west: { texture: "#skull", uv: uv(48, 8, 56, 16) },
+        south: { texture: "#skull", uv: uv(40, 8, 48, 16) },
       },
     };
   }
@@ -1006,7 +1032,37 @@
     ];
   }
 
-  async function buildSkullModel(name, res) {
+  // 玩家头颅的皮肤地址：优先 SkullOwner.Properties.textures[0].Value（base64 profile JSON）
+  // 里的 textures.SKIN.url，其次 CustomSkinLoader 附加信息里直接存的贴图 URL
+  function skullSkinUrl(nbt) {
+    if (!nbt || typeof nbt !== "object") return "";
+    const owner = nbt.SkullOwner ?? (nbt.tag && nbt.tag.SkullOwner);
+    if (!owner || typeof owner !== "object") return "";
+    const props = owner.Properties ?? owner.properties;
+    if (!props || typeof props !== "object") return "";
+    const texs = props.textures ?? props.Textures;
+    if (Array.isArray(texs)) {
+      for (const t of texs) {
+        const v = t && (t.Value ?? t.value);
+        if (typeof v !== "string" || !v) continue;
+        try {
+          const json = JSON.parse(atob(v));
+          const url = json && json.textures && json.textures.SKIN && json.textures.SKIN.url;
+          if (typeof url === "string" && /^https?:\/\//i.test(url)) return url;
+        } catch (error) {}
+      }
+    }
+    const csl = props.CustomSkinLoaderInfo ?? props.customSkinLoaderInfo;
+    if (Array.isArray(csl)) {
+      for (const t of csl) {
+        const v = t && (t.Value ?? t.value);
+        if (typeof v === "string" && /^https?:\/\/textures\.minecraft\.net\/texture\/[0-9a-f]+$/i.test(v)) return v;
+      }
+    }
+    return "";
+  }
+
+  async function buildSkullModel(name, res, nbt) {
     const def = SKULL_MODELS[name];
     if (!def) return null;
     let itemGui = null;
@@ -1015,11 +1071,21 @@
     const gui = { ...BLOCK_GUI, ...(itemGui || {}) };
     // 龙首内置的实体几何按原版 256x256 贴图布局取 UV；若启用的资源包重排了该贴图
     // （如 OptiFine CEM），优先用资源包生效前的原版贴图，避免取到透明/错位区域
-    const texKey = def.vanillaTexture && typeof res.has === "function" && res.has(def.vanillaTexture)
+    let texKey = def.vanillaTexture && typeof res.has === "function" && res.has(def.vanillaTexture)
       ? def.vanillaTexture
       : def.texture;
+    // 玩家头颅：按 SkullOwner 的皮肤地址加载 64x64 远程皮肤贴图，失败时回退默认 Steve
+    if (name === "player_head" && typeof res.remoteTextureKey === "function") {
+      const skinUrl = skullSkinUrl(nbt);
+      if (skinUrl) {
+        const rk = res.remoteTextureKey(skinUrl);
+        if (rk && (await loadImage(res, rk))) texKey = rk;
+      }
+    }
     const model = {
-      elements: def.dragon ? buildDragonHeadElements() : [buildSkullElement(def)],
+      elements: def.dragon
+        ? buildDragonHeadElements()
+        : [buildSkullElement(def), ...(def.hat ? [buildSkullHatElement(def)] : [])],
       textures: { skull: texKey },
       rotation: Array.isArray(gui.rotation) ? gui.rotation : BLOCK_GUI.rotation,
       guiScale: Array.isArray(gui.scale) ? gui.scale : BLOCK_GUI.scale,
@@ -1599,7 +1665,22 @@
       push("entity", nbt.EntityTag.id);
     }
     if (typeof nbt.gem === "string" && nbt.gem.trim()) push("gem", nbt.gem.trim().toLowerCase());
+    if (typeof nbt.cocktail === "string" && nbt.cocktail.trim()) push("cocktail", nbt.cocktail.trim().toLowerCase());
     if (typeof nbt.woodType === "string" && nbt.woodType) push("wood", nbt.woodType.toLowerCase());
+    // ydtwo 魂光灯：NBT Souls>0 时图标切换为 full 变体
+    const souls = nbt.Souls ?? (nbt.tag && nbt.tag.Souls);
+    if (souls !== undefined && souls !== null) push("souls", nbtNum(souls));
+    // 玩家头颅：SkullOwner 决定皮肤贴图，不同玩家需区分缓存
+    const owner = nbt.SkullOwner ?? (nbt.tag && nbt.tag.SkullOwner);
+    if (owner && typeof owner === "object") {
+      const ownerName = typeof owner.Name === "string" ? owner.Name : (typeof owner.name === "string" ? owner.name : "");
+      const idRaw = owner.Id ?? owner.id;
+      let idStr = "";
+      if (Array.isArray(idRaw)) idStr = idRaw.join(",");
+      else if (idRaw && typeof idRaw === "object") idStr = Array.isArray(idRaw.value) ? idRaw.value.join(",") : String(idRaw.value ?? "");
+      else if (idRaw != null) idStr = String(idRaw);
+      push("skull", `${ownerName}|${idStr}`);
+    }
     if (hasEnchantments(nbt)) parts.push("ench=1");
     return parts.join("&");
   }
@@ -1783,6 +1864,452 @@
       tints: null,
     });
     return model ? { model, res } : null;
+  }
+
+  // NetherEx 的霰弹枪是 builtin/entity：物品 json 只有 display，几何写在
+  // ShotgunFistModel / PumpChargeShotgunModel 的 ModelPart 里（实体模型坐标，64x64 贴图）。
+  // JNEItemRenderer 渲染时先 translate(0.5,1.5,0.5)，再绕 X、Y 各转 180°，
+  // 把实体像素坐标 (x,y,z) 映射到物品模型空间 (8-x, 24-y, 8+z)；
+  // 三个轴都反向，因此 ModelPart.Cube 的 box UV 展开要按面重新对应（见各面 uv）。
+  const NETHEREXP_GUNS = {
+    shotgun_fist: {
+      texture: "netherexp:entity/shotgun_fist/normal",
+      // [x0, y0, z0, x1, y1, z1, texOffU, texOffV]（实体模型坐标，已含骨骼 offset）
+      boxes: [
+        [-3, 14, -5, 3, 20, 5, 0, 27],        // 枪身
+        [-4, 13, 5, 4, 21, 8, 0, 49],         // 枪托
+        [-3, 14, -6, 3, 17, 1, 0, 12],        // 上颚
+        [-4, 9, -6, 4, 14, 1, 0, 0],          // 骷髅头
+        [-3, 18, -6, 3, 22, 1, 26, 16],       // 下颚
+        [-1, 20, 3, 1, 24, 5, 0, 43],         // 扳机
+      ],
+    },
+    pump_charge_shotgun: {
+      texture: "netherexp:entity/pump_charge_shotgun/pumps_0",
+      boxes: [
+        [-3, 14, -10, 3, 21, -2, 7, 36],           // 枪身
+        [-4, 13, 5, 4, 22, 8, 0, 51],              // 枪托
+        [-3, 14, -11, 3, 17, -3, 0, 12],           // 上颚
+        [-4, 8, -11, 4, 14, -3, 32, 50],           // 骷髅头
+        [-3, 18, -11, 3, 23, -3, 29, 16],          // 下颚
+        [-1, 21, 2, 1, 26, 5, 22, 51],             // 扳机
+        [-3.02, 13.98, -2, 2.98, 20.98, 5, 38, 36], // 泵动前托
+      ],
+    },
+  };
+
+  async function buildNetherexpGunModel(name, res) {
+    const def = NETHEREXP_GUNS[name];
+    if (!def) return null;
+    if (typeof res.has === "function" && !res.has(def.texture)) return null;
+    const elements = def.boxes.map(([x0, y0, z0, x1, y1, z1, u, v]) => {
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const dz = z1 - z0;
+      const face = (a, b, c, d) => ({ texture: "#gun", uv: [a, b, c, d] });
+      return {
+        from: [8 - x1, 24 - y1, 8 + z0],
+        to: [8 - x0, 24 - y0, 8 + z1],
+        faces: {
+          up: face(u + dz + dx, v + dz, u + dz, v),
+          down: face(u + dz + 2 * dx, v, u + dz + dx, v + dz),
+          north: face(u + dz, v + dz, u + dz + dx, v + dz + dy),
+          south: face(u + dz + dx + dz, v + dz, u + dz + dx + dz + dx, v + dz + dy),
+          west: face(u + dz + dx, v + dz, u + dz + dx + dz, v + dz + dy),
+          east: face(u, v + dz, u + dz, v + dz + dy),
+        },
+      };
+    });
+    // GUI 视角用物品模型 JSON 里作者调好的 display.gui（斜向展示枪口）
+    const data = await res.modelData("netherexp", `item/${name}`);
+    const itemGui = data && data.found && data.display && data.display.gui ? data.display.gui : null;
+    const model = interpretModel({
+      found: true,
+      builtin: "",
+      elements,
+      textures: { gun: def.texture },
+      textureSize: [64, 64],
+      display: itemGui ? { gui: itemGui } : undefined,
+      tints: null,
+    });
+    return model ? { model, res } : null;
+  }
+
+  // ---- 暮色森林奖杯（twilightforest:*_trophy） ----
+  // 奖杯是 builtin/entity：物品 json 只有 display，GUI 图标由 ISTER 组合渲染：
+  // 1) 先用底座圆盘平面贴图（trophy / trophy_minor / trophy_quest）垫底；
+  // 2) 再按 TrophyTileEntityRenderer.render 的变换叠加各 Boss 的 TrophyModel 头部几何。
+  // 这里把 ISTER 的 translate/rotate/scale 链与 ModelPart 骨骼变换预先算进顶点（像素空间），
+  // 再交给统一光栅器渲染（模型 rotation 置 0，即正面正交视图）。
+  const TROPHY_M4 = {
+    id: () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    mul: (a, b) => {
+      const r = new Array(16);
+      for (let i = 0; i < 4; i++) {
+        for (let j = 0; j < 4; j++) {
+          r[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j] + a[i * 4 + 3] * b[12 + j];
+        }
+      }
+      return r;
+    },
+    T: (x, y, z) => [1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z, 0, 0, 0, 1],
+    // 方块单位的平移换算成像素（1 方块 = 16 像素）
+    Tb: (x, y, z) => [1, 0, 0, x * 16, 0, 1, 0, y * 16, 0, 0, 1, z * 16, 0, 0, 0, 1],
+    S: (x, y, z) => [x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1],
+    RX: (r) => { const c = Math.cos(r), s = Math.sin(r); return [1, 0, 0, 0, 0, c, -s, 0, 0, s, c, 0, 0, 0, 0, 1]; },
+    RY: (r) => { const c = Math.cos(r), s = Math.sin(r); return [c, 0, s, 0, 0, 1, 0, 0, -s, 0, c, 0, 0, 0, 0, 1]; },
+    RZ: (r) => { const c = Math.cos(r), s = Math.sin(r); return [c, -s, 0, 0, s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; },
+    apply: (m, p) => [
+      m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3],
+      m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7],
+      m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11],
+    ],
+  };
+  const trophyRad = (deg) => (deg * Math.PI) / 180;
+
+  // ModelPart.translateAndRotate：先平移，再依次绕 Z、Y、X 旋转（pose 里旋转用弧度）
+  function trophyPartMatrix(pose) {
+    const [x, y, z, rx, ry, rz] = pose || [0, 0, 0, 0, 0, 0];
+    let m = TROPHY_M4.T(x || 0, y || 0, z || 0);
+    if (rz) m = TROPHY_M4.mul(m, TROPHY_M4.RZ(rz));
+    if (ry) m = TROPHY_M4.mul(m, TROPHY_M4.RY(ry));
+    if (rx) m = TROPHY_M4.mul(m, TROPHY_M4.RX(rx));
+    return m;
+  }
+
+  // 把一个 ModelPart 子树展开成 quads（盒体与 UV 按 ModelPart.Cube 的 box UV 规则）
+  function emitTrophyPart(part, parentM, out, ctx) {
+    const m = TROPHY_M4.mul(parentM, trophyPartMatrix(part.pose));
+    const [tw, th] = ctx.size;
+    for (const box of part.boxes || []) {
+      const [bx, by, bz, dx, dy, dz, u, v, grow = 0, mirror = false] = box;
+      const x0 = bx - grow, x1 = bx + dx + grow;
+      const y0 = by - grow, y1 = by + dy + grow;
+      const z0 = bz - grow, z1 = bz + dz + grow;
+      // v7, v, v1, v2, v3, v4, v5, v6（实体模型坐标，Y 向下）
+      const P = [
+        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+      ];
+      // 每个面：顶点顺序与顶点对应的 UV（与 ModelPart.Cube / Polygon 一致）
+      const faces = [
+        [[5, 4, 0, 1], [[u + dz + dx, v], [u + dz, v], [u + dz, v + dz], [u + dz + dx, v + dz]]],                           // down (minY)
+        [[2, 3, 7, 6], [[u + dz + 2 * dx, v + dz], [u + dz + dx, v + dz], [u + dz + dx, v], [u + dz + 2 * dx, v]]],          // up (maxY)
+        [[0, 4, 7, 3], [[u + dz, v + dz], [u, v + dz], [u, v + dz + dy], [u + dz, v + dz + dy]]],                            // west (minX)
+        [[1, 0, 3, 2], [[u + dz + dx, v + dz], [u + dz, v + dz], [u + dz, v + dz + dy], [u + dz + dx, v + dz + dy]]],        // north (minZ)
+        [[5, 1, 2, 6], [[u + dz + dx + dz, v + dz], [u + dz + dx, v + dz], [u + dz + dx, v + dz + dy], [u + dz + dx + dz, v + dz + dy]]], // east (maxX)
+        [[4, 5, 6, 7], [[u + dz + dx + dz + dx, v + dz], [u + dz + dx + dz, v + dz], [u + dz + dx + dz, v + dz + dy], [u + dz + dx + dz + dx, v + dz + dy]]], // south (maxZ)
+      ];
+      for (const [idx, uvs] of faces) {
+        const c0 = TROPHY_M4.apply(m, P[idx[0]]);
+        const c1 = TROPHY_M4.apply(m, P[idx[1]]);
+        const c3 = TROPHY_M4.apply(m, P[idx[3]]);
+        let u1 = uvs[0][0];
+        let u2 = uvs[2][0];
+        // mirror：Cube 交换 minX/maxX，等效于几何不变、该面 U 方向镜像（交换 u1/u2）
+        if (mirror) { const t = u1; u1 = u2; u2 = t; }
+        out.push({
+          corner: c0,
+          du: [c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]],
+          dv: [c3[0] - c0[0], c3[1] - c0[1], c3[2] - c0[2]],
+          uv: [u1 / tw, uvs[0][1] / th, u2 / tw, uvs[2][1] / th],
+          dir: "obj",
+          ref: ctx.ref,
+          outward: true,
+        });
+      }
+    }
+    for (const kid of part.kids || []) emitTrophyPart(kid, m, out, ctx);
+  }
+
+  // 雪女王王冠的尖刺（makeFrontCrown / makeSideCrown 共用）
+  function snowCrownSpikes(depth, angleDeg, tilt) {
+    const xRot = (angleDeg * 1.5 * Math.PI) / 180;
+    const xRot2 = (angleDeg * Math.PI) / 180;
+    return [
+      { pose: [0, 0, 0, xRot, 0, 0], boxes: [[-0.5, -3.5, depth, 1, 4, 1, 48, 27]] },
+      { pose: [-2.5, 0, 0, xRot2, 0, -tilt], boxes: [[-0.5, -2.5, depth, 1, 3, 1, 52, 28]] },
+      { pose: [2.5, 0, 0, xRot2, 0, tilt], boxes: [[-0.5, -2.5, depth, 1, 3, 1, 52, 28]] },
+    ];
+  }
+
+  // 暮色恶魂的 9 条触手：TrophyTileEntityRenderer 里 setRotations(0) 的静态结果
+  function urGhastTentacles() {
+    const basePoses = [
+      [4.5, 7.0, 4.5], [-4.5, 7.0, 4.5], [0, 7.0, 0], [5.5, 7.0, -4.5], [-5.5, 7.0, -4.5],
+      [-7.5, 3.5, -1.0], [-7.5, -1.5, 3.5], [7.5, 3.5, -1.0], [7.5, -1.5, 3.5],
+    ];
+    const kids = [];
+    for (let i = 0; i < 9; i++) {
+      const time = (i * 9) / 2;
+      const baseZ = 0.2 * Math.sin(time * 0.3 + i) + 0.4;
+      const baseY = 0.4 * Math.sin(time * 0.3);
+      const extZ = 0.2 + Math.sin(time * 0.3335) * 0.15;
+      const tipZ = 0.1 + Math.sin(time * 0.4445) * 0.2;
+      kids.push({
+        pose: [basePoses[i][0], basePoses[i][1], basePoses[i][2], 0, baseY, baseZ],
+        boxes: [[-1.5, 0, -1.5, 3.333, 5.333, 3.333, 0, 0]],
+        kids: [{
+          pose: [0, 6.66, 0, 0, 0, extZ],
+          boxes: [[-1.5, -1.35, -1.5, 3.333, 6.66, 3.333, 0, 3]],
+          kids: [{
+            pose: [0, 4.0, 0, 0, 0, tipZ],
+            boxes: [[-1.5, 1.3, -1.5, 3.333, 4.0, 3.333, 0, 9]],
+          }],
+        }],
+      });
+    }
+    return kids;
+  }
+
+  const TROPHY_PI = Math.PI;
+  // 盒体格式：[x, y, z, dx, dy, dz, texOffU, texOffV, grow?, mirror?]（ModelPart 实体坐标）
+  // 数据来自 twilightforest 的 *TrophyModel.createHead() / *TrophyLegacyModel.create()；
+  // 未启用 jappa 资源包（无 jappa_models.marker）时，Hydra / Minoshroom / SnowQueen / QuestRam 用 legacy 模型。
+  const TWILIGHT_TROPHIES = {
+    naga_trophy: {
+      variant: "naga", disc: "item/trophy", texture: "model/nagahead", size: [64, 32],
+      root: {
+        pose: [0, -4, 0, 0, TROPHY_PI, 0],
+        boxes: [[-8, -16, -8, 16, 16, 16, 0, 0]],
+        kids: [{ pose: [0, 0, 0], boxes: [[-3, -3, -14, 6, 0, 6, 42, 0]] }],
+      },
+    },
+    lich_trophy: {
+      variant: "lich", disc: "item/trophy", texture: "model/twilightlich64", size: [64, 64],
+      root: {
+        pose: [0, -4, 0, 0, TROPHY_PI, 0],
+        boxes: [[-4, -8, -4, 8, 8, 8, 0, 0]],
+        // 王冠：head 的子部件，pivot 相对 head 再偏移 (0,-4,0)，盒体 grow 0.5
+        kids: [{ pose: [0, -4, 0], boxes: [[-4, -8, -4, 8, 8, 8, 32, 0, 0.5]] }],
+      },
+    },
+    hydra_trophy: {
+      variant: "hydra", disc: "item/trophy", texture: "model/hydra4", size: [512, 256],
+      root: {
+        pose: [-16, 0, 0, 0, TROPHY_PI, 0],
+        boxes: [
+          [-16, -14, -16, 32, 24, 32, 272, 0],
+          [-15, -2, -40, 30, 12, 24, 272, 56],
+          [-15, 10, -4, 30, 8, 16, 272, 132],
+          [-2, -30, 4, 4, 24, 24, 128, 200],
+          [-12, 10, -33, 2, 5, 2, 272, 156],
+          [10, 10, -33, 2, 5, 2, 272, 156],
+          [-8, 9, -33, 16, 2, 2, 280, 156],
+          [-10, 9, -29, 2, 2, 16, 280, 160],
+          [8, 9, -29, 2, 2, 16, 280, 160],
+        ],
+        kids: [
+          {
+            // GUI 下 openMouthForTrophy(0.35)：下颚绕 Z 轴张开 0.35*1.0471976 弧度
+            pose: [0, 10, -20, 0, 0, 0.35 * 1.0471976],
+            boxes: [
+              [-15, 0, -16, 30, 8, 32, 272, 92],
+              [-10, -5, -15, 2, 5, 2, 272, 156],
+              [8, -5, -15, 2, 5, 2, 272, 156],
+              [-8, -1, -15, 16, 2, 2, 280, 156],
+              [-10, -1, -9, 2, 2, 16, 280, 160],
+              [8, -1, -9, 2, 2, 16, 280, 160],
+            ],
+          },
+          { pose: [0, 0, -14, -0.5235988, 0, 0], boxes: [[-24, -48, 16, 48, 48, 4, 272, 200]] },
+        ],
+      },
+    },
+    ur_ghast_trophy: {
+      variant: "ur_ghast", disc: "item/trophy", texture: "model/towerboss", size: [64, 32],
+      root: { pose: [0, 8, 0, 0, TROPHY_PI, 0], boxes: [[-8, -8, -8, 16, 16, 16, 0, 0]], kids: urGhastTentacles() },
+    },
+    snow_queen_trophy: {
+      variant: "snow_queen", disc: "item/trophy", texture: "model/snowqueen", size: [64, 32],
+      root: {
+        pose: [0, -4, 0, 0, TROPHY_PI, 0],
+        boxes: [[-4, -8, -4, 8, 8, 8, 0, 0]],
+        kids: [{
+          pose: [0, 0, 0],
+          kids: [
+            { pose: [0, -6, -4], boxes: [[-4.5, -0.5, -0.5, 9, 1, 1, 28, 30]], kids: snowCrownSpikes(-1, 10, 0.17453279) },
+            { pose: [0, -6, 4], boxes: [[-4.5, -0.5, -0.5, 9, 1, 1, 28, 30]], kids: snowCrownSpikes(0, -10, 0.17453279) },
+            { pose: [-4, -6, 0, 0, 1.5707964, 0], boxes: [[-3.5, -0.5, -0.5, 7, 1, 1, 28, 28]], kids: snowCrownSpikes(-1, 10, 0.17453294) },
+            { pose: [4, -6, 0, 0, 1.5707964, 0], boxes: [[-3.5, -0.5, -0.5, 7, 1, 1, 28, 28]], kids: snowCrownSpikes(0, -10, 0.17453294) },
+          ],
+        }],
+      },
+    },
+    minoshroom_trophy: {
+      variant: "minoshroom", disc: "item/trophy_minor", texture: "model/minoshroomtaur", size: [128, 32],
+      root: {
+        pose: [0, -6, -9, 0, TROPHY_PI, 0],
+        boxes: [[-4, -8, -4, 8, 8, 8, 96, 16]],
+        kids: [
+          { pose: [0, -2, -4], boxes: [[-2, -1, -1, 4, 3, 1, 105, 28]] },
+          {
+            pose: [-2.5, -6.5, 0, 0, -0.43633235, 0.17453294],
+            boxes: [[-5.5, -1.5, -1.5, 5, 3, 3, 0, 0]],
+            kids: [{ pose: [-4.5, 0, 0, 0, -0.2617994, 0.7853982], boxes: [[-3.5, -1, -1, 3, 2, 2, 16, 0]] }],
+          },
+          {
+            pose: [2.5, -6.5, 0, 0, 0.43633235, -0.17453294],
+            boxes: [[0.5, -1.5, -1.5, 5, 3, 3, 0, 0, 0, true]],
+            kids: [{ pose: [4.5, 0, 0, 0, 0.2617994, -0.7853982], boxes: [[0.5, -1, -1, 3, 2, 2, 16, 0]] }],
+          },
+        ],
+      },
+    },
+    knight_phantom_trophy: {
+      variant: "knight_phantom", disc: "item/trophy_minor", texture: "model/phantomskeleton", size: [64, 32],
+      // 头盔用 armor/phantom_1 且 alpha=0.0625 在 cutout 下被丢弃，游戏内也不显示，故只渲染头骨
+      root: { pose: [0, -4, 0, 0, TROPHY_PI, 0], boxes: [[-4, -8, -4, 8, 8, 8, 0, 0]] },
+    },
+    alpha_yeti_trophy: {
+      variant: "alpha_yeti", disc: "item/trophy_minor", texture: "model/yetialpha", size: [256, 128],
+      root: {
+        pose: [0, -6, 0, 0, TROPHY_PI, 0],
+        boxes: [
+          [-24, -24, -18, 48, 54, 36, 80, 0],
+          [8, -20, -19.5, 12, 12, 2, 64, 0],
+          [-17, -8, -19.5, 34, 29, 2, 121, 50],
+          [-20, -20, -19.5, 12, 12, 2, 64, 0],
+        ],
+        kids: [
+          {
+            pose: [22, 6, -1, 0, 0.5236, 0.0873],
+            boxes: [[1.6981, -10.9848, -5.1743, 10, 10, 10, 0, 108]],
+            kids: [{ pose: [11, -2, 0, 0, 0.3491, 0.0873], boxes: [[0.4505, -7.9433, -4.3855, 18, 8, 8, 40, 108]] }],
+          },
+          {
+            pose: [24, -4, -1, 0, 0.5236, -0.2618],
+            boxes: [[0.8966, -10.8637, -4.4824, 10, 10, 10, 0, 108]],
+            kids: [{ pose: [9, -1, 0, 0, 0.3491, -0.2618], boxes: [[2.5764, -8.5, -2.8753, 18, 8, 8, 40, 108]] }],
+          },
+          {
+            pose: [24, -16, -1, 0, 0.5236, -0.6109],
+            boxes: [[1.9869, -10.2766, -3.8528, 10, 10, 10, 0, 108]],
+            kids: [{ pose: [8, -2, 0, 0, 0.3491, -0.6109], boxes: [[4.9031, -5.5443, -1.7225, 18, 8, 8, 40, 108]] }],
+          },
+          {
+            pose: [-22, 6, -1, 0, -0.5236, -0.0873],
+            boxes: [[-11.6981, -10.9848, -5.1743, 10, 10, 10, 0, 108, 0, true]],
+            kids: [{ pose: [-11, -2, 0, 0, -0.3491, -0.0873], boxes: [[-18.4505, -7.9433, -4.3855, 18, 8, 8, 40, 108, 0, true]] }],
+          },
+          {
+            pose: [-24, -4, -1, 0, -0.5236, 0.2618],
+            boxes: [[-10.8966, -10.8637, -4.4824, 10, 10, 10, 0, 108, 0, true]],
+            kids: [{ pose: [-9, -1, 0, 0, -0.3491, 0.2618], boxes: [[-20.5764, -8.5, -2.8753, 18, 8, 8, 40, 108, 0, true]] }],
+          },
+          {
+            pose: [-24, -16, -1, 0, -0.5236, 0.6109],
+            boxes: [[-11.9869, -10.2766, -3.8528, 10, 10, 10, 0, 108, 0, true]],
+            kids: [{ pose: [-8, -2, 0, 0, -0.3491, 0.6109], boxes: [[-22.9031, -5.5443, -1.7225, 18, 8, 8, 40, 108, 0, true]] }],
+          },
+        ],
+      },
+    },
+    quest_ram_trophy: {
+      variant: "quest_ram", disc: "item/trophy_quest", texture: "model/questram", size: [128, 128],
+      root: {
+        pose: [0, -4, 0, 0, TROPHY_PI, 0],
+        boxes: [
+          [-6, -4.5, -7, 12, 9, 15, 0, 70],
+          [5, -9, 1, 4, 4, 6, 0, 94],
+          [7, -8, 6, 3, 4, 4, 20, 96],
+          [8, -6, 8, 3, 6, 3, 34, 95],
+          [9.5, -2, 6, 3, 3, 3, 46, 98],
+          [11, 0, 1, 3, 3, 6, 58, 95],
+          [12, -4, -1, 3, 6, 3, 76, 95],
+          [13, -6, 1, 3, 3, 4, 88, 97],
+          [-9, -9, 1, 4, 4, 6, 0, 94],
+          [-10, -8, 6, 3, 4, 4, 20, 96],
+          [-11, -6, 8, 3, 6, 3, 34, 95],
+          [-12.5, -2, 6, 3, 3, 3, 46, 98],
+          [-14, 0, 1, 3, 3, 6, 58, 95],
+          [-15, -4, -1, 3, 6, 3, 76, 95],
+          [-16, -6, 1, 3, 3, 4, 88, 97],
+        ],
+        kids: [
+          { pose: [0, -7, -1, 0.5235988, 0, 0], boxes: [[-5.5, -1, -6, 11, 9, 12, 54, 73]] },
+        ],
+      },
+    },
+  };
+
+  // ISTER 的 GUI 变换链 + TrophyTileEntityRenderer.render 的变体缩放/平移
+  function trophyHeadMatrix(variant, yAngleDeg = 45) {
+    let m = TROPHY_M4.id();
+    m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0.5, 0.5, 0.5));
+    if (variant === "hydra" || variant === "quest_ram") m = TROPHY_M4.mul(m, TROPHY_M4.S(0.9, 0.9, 0.9));
+    m = TROPHY_M4.mul(m, TROPHY_M4.RX(trophyRad(30)));
+    // ISTER 用 Axis.YN.rotationDegrees(angle)：绕 -Y 转 angle 等价于绕 +Y 转 -angle；
+    // 关闭旋转时 angle=-45（等价 +45°），旋转时 angle=rotationTicker（每 tick +1°）
+    m = TROPHY_M4.mul(m, TROPHY_M4.RY(trophyRad(yAngleDeg)));
+    m = TROPHY_M4.mul(m, TROPHY_M4.Tb(-0.5, -0.5, -0.5));
+    m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0, 0.25, 0));
+    if (variant === "ur_ghast") m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0, 0.5, 0));
+    if (variant === "alpha_yeti") m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0, -0.15, 0));
+    // TrophyTileEntityRenderer.render(null, 180, ..., GUI)
+    m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0.5, 0.01, 0.5));
+    m = TROPHY_M4.mul(m, TROPHY_M4.S(-1, -1, 1));
+    switch (variant) {
+      case "hydra":
+        m = TROPHY_M4.mul(m, TROPHY_M4.S(0.25, 0.25, 0.25));
+        m = TROPHY_M4.mul(m, TROPHY_M4.Tb(1.0, -1.15, 0));
+        break;
+      case "naga":
+        m = TROPHY_M4.mul(m, TROPHY_M4.S(0.5, 0.5, 0.5));
+        m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0, 0.25, 0));
+        break;
+      case "lich":
+        m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0, 0.25, 0));
+        break;
+      case "ur_ghast":
+        m = TROPHY_M4.mul(m, TROPHY_M4.S(0.5, 0.5, 0.5));
+        break;
+      case "snow_queen":
+        m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0, 0.25, 0));
+        break;
+      case "minoshroom":
+        m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0, 0.12, 0.56));
+        // MinoshroomTrophyLegacyModel.render 里的 translate(0, 0.25, 0)
+        m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0, 0.25, 0));
+        break;
+      case "knight_phantom":
+        m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0, 0.25, 0));
+        break;
+      case "alpha_yeti":
+        m = TROPHY_M4.mul(m, TROPHY_M4.S(0.2, 0.2, 0.2));
+        m = TROPHY_M4.mul(m, TROPHY_M4.Tb(0, -1.5, 0));
+        break;
+      case "quest_ram":
+        m = TROPHY_M4.mul(m, TROPHY_M4.S(0.7, 0.7, 0.7));
+        break;
+    }
+    return m;
+  }
+
+  async function buildTwilightTrophyModel(name, res, yAngleDeg = 45) {
+    const def = TWILIGHT_TROPHIES[name];
+    if (!def) return null;
+    const texKey = `twilightforest:${def.texture}`;
+    const discKey = `twilightforest:${def.disc}`;
+    if (typeof res.has === "function" && (!res.has(texKey) || !res.has(discKey))) return null;
+    const quads = [];
+    // 底座圆盘：ISTER 先 translate(0.5, 0.5, -1.5) 再用平面物品模型渲染，
+    // 平面在模型空间 z≈8 像素，最终落在 z=-24（头模型后方）并正对屏幕。
+    quads.push({
+      corner: [0, 16, -24],
+      du: [16, 0, 0],
+      dv: [0, -16, 0],
+      uv: [0, 0, 1, 1],
+      dir: "south",
+      ref: { ns: "twilightforest", path: def.disc },
+      shade: 1,
+    });
+    emitTrophyPart(def.root, trophyHeadMatrix(def.variant, yAngleDeg), quads, {
+      ref: { ns: "twilightforest", path: def.texture },
+      size: def.size,
+    });
+    const model = { rotation: [0, 0, 0], guiScale: [1, 1, 1], textureSize: [16, 16], tints: null };
+    return { quads, model };
   }
 
   // 原版旗帜（builtin/entity）：按 BannerModel 的旗面 + 横杆 + 旗杆还原几何，
@@ -2013,7 +2540,7 @@
 
     // 原版头颅由实体模型渲染（builtin/entity + particle: soul_sand），单独还原头盒
     if (ns === "minecraft" && SKULL_MODELS[name]) {
-      const skull = await buildSkullModel(name, res);
+      const skull = await buildSkullModel(name, res, nbt);
       if (skull) {
         const url = await renderQuads(skull.quads, skull.model, res);
         if (url) return finish(url);
@@ -2043,6 +2570,26 @@
         const quads = buildStandardQuads(box.model);
         applyItemTints(box.model, quads, itemId, res, nbt);
         const url = await renderQuads(quads, box.model, res);
+        if (url) return finish(url);
+      }
+    }
+    // NetherEx 霰弹枪（builtin/entity，几何来自 ShotgunFistModel / PumpChargeShotgunModel 的 ModelPart）
+    if (ns === "netherexp" && NETHEREXP_GUNS[name]) {
+      const gun = await buildNetherexpGunModel(name, res);
+      if (gun) {
+        gun.model.__id = itemId;
+        const quads = buildStandardQuads(gun.model);
+        applyItemTints(gun.model, quads, itemId, res, nbt);
+        const url = await renderQuads(quads, gun.model, res);
+        if (url) return finish(url);
+      }
+    }
+    // 暮色森林奖杯（builtin/entity）：圆盘底座贴图 + 各 Boss 的 TrophyModel 头部。
+    // 图标取游戏内关闭旋转（rotateTrophyHeadsGui=false）时的静止角度 -45°。
+    if (ns === "twilightforest" && TWILIGHT_TROPHIES[name]) {
+      const trophy = await buildTwilightTrophyModel(name, res);
+      if (trophy) {
+        const url = await renderQuads(trophy.quads, trophy.model, res);
         if (url) return finish(url);
       }
     }
@@ -2153,8 +2700,13 @@
     }
 
     // GeckoLib / Bedrock 动态模型：builtin/entity 物品，以及模型本身是生成平面图标、
-    // 但模组提供了同名 geo 的物品（如 mowziesmobs 的面具/护手，游戏内实际由自定义渲染器画 3D）
-    if ((entityItem || !model) && typeof res.geoData === "function") {
+    // 但模组提供了同名 geo 的物品（如 mowziesmobs 的面具/护手，游戏内实际由自定义渲染器画 3D）。
+    // MCreator GeckoLib 模组的展示实体 geo 也会与物品同名（如 more_critters:critter_atlas / ooze_rod），
+    // 这类模组把实体贴图放在 textures/entities/<name>.png，物品本身仍是 item/generated 平面贴图，
+    // 不能拿实体 geo 当物品渲染器。
+    const entityModelGeo = !entityItem && typeof res.has === "function" && typeof res.resolveKey === "function"
+      && res.has(res.resolveKey(res.key(ns, `entities/${name}`)));
+    if ((entityItem || !model) && !entityModelGeo && typeof res.geoData === "function") {
       let geo = await res.geoData(ns, name);
       let geoName = name;
       let geoOptions = null;

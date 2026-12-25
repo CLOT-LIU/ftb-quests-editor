@@ -967,7 +967,6 @@ textarea {
 .statusbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
   padding: 0 10px;
   background: #1a1d22;
@@ -983,11 +982,54 @@ textarea {
   white-space: nowrap;
 }
 
+/* 状态文字：进度条与百分比固定在左侧，文字占剩余空间 */
+.statusbar #status {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .statusbar .error {
   color: #e08a72;
 }
 
+/* 索引进度条（状态栏最左，仅索引时显示；固定宽度与位置） */
+.statusbar .progress {
+  flex: 0 0 220px;
+  width: 220px;
+  height: 6px;
+  border-radius: 3px;
+  background: #262b33;
+  overflow: hidden;
+}
+
+.statusbar .progress.hidden {
+  display: none;
+}
+
+.statusbar .progressFill {
+  width: 0%;
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #4c9aff, #6fd3a8);
+  transition: width 0.12s linear;
+}
+
+/* 百分比：进度条右边、状态文字左边，固定宽度 */
+.statusbar .progressPct {
+  flex: 0 0 36px;
+  width: 36px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #8f9aa8;
+}
+
+.statusbar .progressPct.hidden {
+  display: none;
+}
+
 .cursorInfo {
+  flex: 0 0 auto;
+  text-align: right;
   font-variant-numeric: tabular-nums;
   color: #6f7a88;
 }
